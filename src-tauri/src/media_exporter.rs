@@ -1,0 +1,329 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use rayon::prelude::*;
+
+use crate::bms_exporter;
+use crate::bundle_service::{self, BundleSession};
+use crate::models::{ExtractBatchResult, ExtractOptions, SongEntry, SongExportResult};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_path(ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "deflate_bms_rs_{}_{}_{}.{}",
+        std::process::id(),
+        ts,
+        seq,
+        ext
+    ))
+}
+
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let c_default = PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe");
+    if c_default.is_file() {
+        return Some(c_default);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join("ffmpeg.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        for sub in [
+            r"DeflateBmsViewer\ffmpeg\ffmpeg.exe",
+            r"MuseDashBmsViewer\ffmpeg\ffmpeg.exe",
+            r"MuseDashBgmTool\ffmpeg\ffmpeg.exe",
+            r"YouTubeTool\ffmpeg\ffmpeg.exe",
+        ] {
+            let cand = base.join(sub);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn sanitize_file_name(name: &str) -> String {
+    let invalid = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if invalid.contains(&c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    s = s.trim().trim_end_matches('.').to_string();
+    if s.is_empty() {
+        s = "untitled".to_string();
+    }
+    let upper = s.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "LPT1" | "LPT2"
+    ) {
+        s.push('_');
+    }
+    if s.chars().count() > 120 {
+        s = s.chars().take(120).collect();
+    }
+    s
+}
+
+pub fn convert_fsb_with_ffmpeg(
+    ffmpeg: &Path,
+    fsb_path: &Path,
+    output_path: &Path,
+    format: &str,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(fsb_path)
+        .arg("-vn");
+
+    match format {
+        "mp3" => {
+            cmd.args(["-c:a", "libmp3lame", "-b:a", "320k"]);
+        }
+        "wav" => {
+            cmd.args(["-c:a", "pcm_s16le"]);
+        }
+        "flac" => {
+            cmd.args(["-c:a", "flac"]);
+        }
+        _ => {
+            cmd.args(["-c:a", "libvorbis", "-q:a", "8"]);
+        }
+    }
+    cmd.arg(output_path);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("FFmpeg 실행 실패: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("FFmpeg 변환 실패 ({format}): {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+fn write_audio_formats(
+    fsb_bytes: &[u8],
+    ffmpeg: &Path,
+    out_base: &Path,
+    formats: &[String],
+) -> Result<Vec<String>, String> {
+    let temp_fsb = unique_temp_path("fsb");
+    fs::write(&temp_fsb, fsb_bytes).map_err(|e| format!("임시 FSB 저장 실패: {e}"))?;
+
+    let mut written = Vec::new();
+    let res: Result<(), String> = (|| {
+        for fmt in formats {
+            let f = fmt.trim().to_ascii_lowercase();
+            if !matches!(f.as_str(), "ogg" | "mp3" | "wav" | "flac") {
+                continue;
+            }
+            let out_path = PathBuf::from(format!("{}.{}", out_base.display(), f));
+            convert_fsb_with_ffmpeg(ffmpeg, &temp_fsb, &out_path, &f)?;
+            written.push(out_path.to_string_lossy().to_string());
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_file(&temp_fsb);
+    res?;
+    Ok(written)
+}
+
+fn export_single_song(
+    session: &BundleSession,
+    song: &SongEntry,
+    out_root: &Path,
+    options: &ExtractOptions,
+    ffmpeg: Option<&Path>,
+) -> SongExportResult {
+    let mut exported_files = Vec::new();
+    let mut warnings = Vec::new();
+    let mut bms_count = 0usize;
+
+    let folder_name = sanitize_file_name(&format!("{}_{}", song.id, song.title));
+    let dir = out_root.join(folder_name);
+    let created_dir = !dir.exists();
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return SongExportResult {
+            song_id: song.id.clone(),
+            title: song.title.clone(),
+            output_dir: dir.to_string_lossy().to_string(),
+            exported_files,
+            bms_count: 0,
+            warnings,
+            error: Some(format!("출력 폴더 생성 실패: {e}")),
+        };
+    }
+
+    // 1. 커버 PNG
+    if options.include_cover {
+        if let Some(png_bytes) = bundle_service::extract_cover_png(session, song) {
+            let p = dir.join("cover.png");
+            if fs::write(&p, &png_bytes).is_ok() {
+                exported_files.push(p.to_string_lossy().to_string());
+            } else {
+                warnings.push("cover.png 저장에 실패했습니다.".into());
+            }
+        } else {
+            warnings.push("커버 이미지를 찾지 못했습니다.".into());
+        }
+    }
+
+    // 2. 오디오 FSB5 → FFmpeg 변환
+    if !options.formats.is_empty() {
+        if let Some(fsb_bytes) = bundle_service::extract_audio_fsb(session, song) {
+            if let Some(ff) = ffmpeg {
+                match write_audio_formats(&fsb_bytes, ff, &dir.join("music"), &options.formats) {
+                    Ok(files) => exported_files.extend(files),
+                    Err(e) => warnings.push(e),
+                }
+            } else {
+                warnings.push("FFmpeg를 찾지 못해 음원 변환을 건너뛰었습니다.".into());
+            }
+        } else {
+            warnings.push("본곡 AudioClip을 찾지 못했습니다.".into());
+        }
+    }
+
+    // 3. 전 난이도 BMS
+    let mut chart_summaries = Vec::new();
+    if options.include_bms || options.include_info {
+        let mut used = HashSet::new();
+        for slot in &song.charts {
+            match bundle_service::load_chart(session, song, slot) {
+                Ok(chart) => {
+                    chart_summaries.push(serde_json::json!({
+                        "name": slot.name,
+                        "difficulty": slot.difficulty,
+                        "sampleRate": chart.sample_rate,
+                        "initialBpm": chart.initial_bpm,
+                        "durationSec": chart.duration_sec,
+                        "totalNotes": chart.notes.len(),
+                        "tapCount": chart.tap_count(),
+                        "holdCount": chart.hold_count(),
+                        "lanes": chart.lane_names,
+                    }));
+
+                    if options.include_bms {
+                        let bms = bms_exporter::to_bms(&chart, Some(&song.title));
+                        let base = sanitize_file_name(&slot.name);
+                        let mut candidate = format!("{base}.bms");
+                        let mut dup = 2;
+                        while !used.insert(candidate.to_ascii_lowercase()) {
+                            candidate = format!("{base}_{dup}.bms");
+                            dup += 1;
+                        }
+                        let p = dir.join(&candidate);
+                        if fs::write(&p, bms.as_bytes()).is_ok() {
+                            exported_files.push(p.to_string_lossy().to_string());
+                            bms_count += 1;
+                        } else {
+                            warnings.push(format!("{candidate} 저장 실패"));
+                        }
+                    }
+                }
+                Err(e) => warnings.push(format!("{} 파싱 실패: {e}", slot.name)),
+            }
+        }
+    }
+
+    if exported_files.is_empty() {
+        if created_dir {
+            let _ = fs::remove_dir(&dir);
+        }
+        return SongExportResult {
+            song_id: song.id.clone(),
+            title: song.title.clone(),
+            output_dir: dir.to_string_lossy().to_string(),
+            exported_files,
+            bms_count: 0,
+            warnings: warnings.clone(),
+            error: Some(if warnings.is_empty() {
+                "추출할 파일이 없습니다.".into()
+            } else {
+                warnings.join("; ")
+            }),
+        };
+    }
+
+    // 4. info.json
+    if options.include_info {
+        let info_obj = serde_json::json!({
+            "id": song.id,
+            "title": song.title,
+            "coverContainerPath": song.cover_container_path,
+            "audioContainerPath": song.audio_container_path,
+            "charts": chart_summaries,
+        });
+        if let Ok(json) = serde_json::to_string_pretty(&info_obj) {
+            let p = dir.join("info.json");
+            if fs::write(&p, json.as_bytes()).is_ok() {
+                exported_files.push(p.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    SongExportResult {
+        song_id: song.id.clone(),
+        title: song.title.clone(),
+        output_dir: dir.to_string_lossy().to_string(),
+        exported_files,
+        bms_count,
+        warnings,
+        error: None,
+    }
+}
+
+pub fn export_batch(
+    session: &BundleSession,
+    songs: &[SongEntry],
+    out_root: &Path,
+    options: &ExtractOptions,
+) -> ExtractBatchResult {
+    let started = Instant::now();
+    let ffmpeg = find_ffmpeg();
+
+    let results: Vec<SongExportResult> = songs
+        .par_iter()
+        .map(|s| export_single_song(session, s, out_root, options, ffmpeg.as_deref()))
+        .collect();
+
+    let succeeded = results.iter().filter(|r| r.error.is_none()).count();
+    let failed = results.len() - succeeded;
+
+    ExtractBatchResult {
+        total: results.len(),
+        succeeded,
+        failed,
+        duration_ms: started.elapsed().as_millis(),
+        results,
+    }
+}

@@ -1,0 +1,39 @@
+# deflate-bms-viewer-rs (`AGENTS.md`)
+
+**DEFLATE (`dizzylab.castor`, Steam App ID `3921360`)** 전용 독립 번들 BMS 뷰어 & 추출기의 **Tauri v2 + Rust + React** 이식판 (`H:\source\repos\deflate-bms-viewer` 원본 100% 패리티).
+
+## 대상 게임 & 번들 구조
+- **대상 게임:** DEFLATE 1.2 (Build `26402105`, Unity `2022.3.62f2`, IL2CPP x64), 기본 경로 `H:\steam\steamapps\common\DEFLATE`
+- **번들 위치:** `DEFLATE_Data\StreamingAssets\aa\StandaloneWindows64\defaultlocalgroup_assets_all_*.bundle` (약 1.05 GiB / 1,131,373,841 bytes 단일 UnityFS 번들)
+- **스트리밍 최적화 (`src-tauri/src/unity_bundle.rs`):**
+  - `UnityBundle::open_assets_only()`는 1.13GB 파일 전체를 메모리에 올리지 않고, `File` + `Seek`로 UnityFS 헤더·블록 테이블과 `SerializedFile` 영역만 압축 해제한다.
+  - `SerializedFileIndex`는 `path_id -> index` 해시맵으로 O(1) 오브젝트 조회를 제공하고, `Arc<BundleSession>`으로 세션에 캐시된다.
+  - 커버(`Texture2D` / `Sprite -> m_RD.texture`, `.resS`) 및 음원(`AudioClip`, `.resource`)은 `read_uncompressed_range()`로 해당 오프셋에 겹치는 LZ4 블록만 온디맨드로 디코드한다.
+
+## 차트 파싱 · BMS 역변환 · 미디어 추출
+- **인덱싱 (`src-tauri/src/bundle_service.rs`):** `AssetBundle.m_Container`의 `Assets/_track/<ID>/...` 항목을 `rayon` 병렬로 그룹화하여 119곡 / 355개 차트를 약 `38 ms`(웜 캐시)에 인덱싱한다.
+- **차트 파싱:** SonicBloom Koreography(`Koreography` + `KoreographyTrackBase` `mEventList`)에서 9개 레인(`hihat_1~4`, `kick_left/right`, `snare_left/right`, `drop`)을 읽는다. `mTempoSections`가 기본값(120 BPM 단일 섹션)이면 `beat` 트랙 박자선 간격 중앙값으로 실제 BPM을 복원하며, `EndSample > StartSample && (EndTimeSec - TimeSec) > 0.15` 초과 이벤트만 홀드 노트로 분류한다.
+- **BMS 규격 (`src-tauri/src/bms_exporter.rs`):** `#BMSEDITER_PROFILE deflate` (`16, 11, 12, 13, 14` 채널, 동일 틱 중첩 시 `26/21/22/23/24` 오버플로, `#WAV01~09` 단노트, `#WAV0A~0P` 홀드 쌍, `#BPM01..` 확장 변속, 192틱 마디 GCD 압축).
+- **음원·커버 일괄 추출 (`src-tauri/src/media_exporter.rs`):** `rayon` 병렬로 곡별 `<ID>_<Title>` 폴더에 전 난이도 `.bms`, `music.{ogg|mp3|wav|flac}`(FFmpeg FSB5 변환), `cover.png`(상하 반전 RGBA → PNG), `info.json`을 저장한다.
+
+## 프론트엔드 & Tauri 설정
+- **Vite dev port:** `1423` (`vite.config.ts`)
+- **Tauri Identifier / Product:** `com.hwayoungwang.deflate-bms-viewer-rs` / `DEFLATE BMS Viewer RS`
+- **UI (`src/App.tsx`, `src/styles.css`):** 다크 모드 2-Pane 레이아웃 — 게임 폴더 선택·스캔, 검색·난이도 필터, 체크박스 일괄 추출, 난이도별 BMS 뷰어·복사·저장, Koreography 원본 미리보기, 추출 설정 & 결과 테이블.
+
+## 빌드 · 테스트 명령
+```powershell
+# 프론트엔드 빌드
+Set-Location "H:\source\repos\deflate-bms-viewer-rs"
+npm install
+npm run build
+
+# Rust 단위 + 실제 DEFLATE 번들 통합 테스트
+Set-Location "H:\source\repos\deflate-bms-viewer-rs\src-tauri"
+cargo test --release -- --nocapture
+
+# Release 단일 실행 파일(.exe) 패키징
+Set-Location "H:\source\repos\deflate-bms-viewer-rs"
+npx tauri build --no-bundle
+# 출력: H:\source\repos\deflate-bms-viewer-rs\src-tauri\target\release\deflate-bms-viewer-rs.exe
+```
