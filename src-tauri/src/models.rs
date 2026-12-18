@@ -102,6 +102,8 @@ pub struct ChartViewItem {
     pub bpm_change_count: usize,
     pub bms_text: String,
     pub raw_preview_text: String,
+    /// BMS 출력 경고 (충돌 병합 · BPM 초과 · 동기 불일치)
+    pub bms_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +112,8 @@ pub struct SongDetailResponse {
     pub song_id: String,
     pub cover_data_url: Option<String>,
     pub charts: Vec<ChartViewItem>,
+    /// 불러오지 못한 차트별 오류 메시지
+    pub chart_errors: Vec<String>,
     pub load_ms: u128,
 }
 

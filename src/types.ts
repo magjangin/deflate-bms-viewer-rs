@@ -39,12 +39,16 @@ export interface ChartViewItem {
   bpmChangeCount: number;
   bmsText: string;
   rawPreviewText: string;
+  /** BMS 변환 중 생긴 경고 (겹친 이벤트 병합, BPM 테이블 초과, 동기 불일치) */
+  bmsWarnings: string[];
 }
 
 export interface SongDetailResponse {
   songId: string;
   coverDataUrl: string | null;
   charts: ChartViewItem[];
+  /** 파싱에 실패한 차트별 오류 (`이름 (난이도): 사유`) */
+  chartErrors: string[];
   loadMs: number;
 }
 

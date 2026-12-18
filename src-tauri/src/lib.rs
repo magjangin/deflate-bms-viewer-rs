@@ -108,16 +108,18 @@ async fn load_song_detail(
         let cover_data_url = bundle_service::extract_cover_png(&session, &song)
             .map(|png| bundle_service::cover_to_data_url(&png));
 
-        let chart_items: Vec<ChartViewItem> = song
+        // 실패한 차트는 목록에서 사라지지 않도록 (난이도, 오류)로 모아 UI에 보여 준다.
+        let results: Vec<Result<ChartViewItem, String>> = song
             .charts
             .par_iter()
-            .filter_map(|slot| {
-                let chart = bundle_service::load_chart(&session, &song, slot).ok()?;
-                let bms_text = bms_exporter::to_bms(&chart, Some(&song.title));
+            .map(|slot| {
+                let chart = bundle_service::load_chart(&session, &song, slot)
+                    .map_err(|e| format!("{} ({}): {e}", slot.name, slot.difficulty))?;
+                let bms = bms_exporter::to_bms_report(&chart, Some(&song.title));
                 let tap_count = chart.tap_count();
                 let hold_count = chart.hold_count();
                 let bpm_change_count = chart.bpm_events.len().saturating_sub(1);
-                Some(ChartViewItem {
+                Ok(ChartViewItem {
                     name: slot.name.clone(),
                     difficulty: slot.difficulty.clone(),
                     sample_rate: chart.sample_rate,
@@ -128,16 +130,26 @@ async fn load_song_detail(
                     hold_count,
                     lane_names: chart.lane_names,
                     bpm_change_count,
-                    bms_text,
+                    bms_text: bms.text,
                     raw_preview_text: chart.raw_preview_text,
+                    bms_warnings: bms.warnings,
                 })
             })
             .collect();
+        let mut chart_items: Vec<ChartViewItem> = Vec::with_capacity(results.len());
+        let mut chart_errors: Vec<String> = Vec::new();
+        for r in results {
+            match r {
+                Ok(item) => chart_items.push(item),
+                Err(e) => chart_errors.push(e),
+            }
+        }
 
         Ok(SongDetailResponse {
             song_id: song.id,
             cover_data_url,
             charts: chart_items,
+            chart_errors,
             load_ms: started.elapsed().as_millis(),
         })
     })
