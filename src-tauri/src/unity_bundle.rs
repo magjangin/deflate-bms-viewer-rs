@@ -151,7 +151,11 @@ impl<'a> BinReader<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
+        if self
+            .pos
+            .checked_add(n)
+            .map_or(true, |end| end > self.data.len())
+        {
             return Err(format!(
                 "바이너리 EOF: pos={} need={} len={}",
                 self.pos,
@@ -198,6 +202,32 @@ impl<'a> BinReader<'a> {
         Ok(self.read_u32()? as i32)
     }
 
+    /// 개수 필드(i32)를 읽고, 음수이거나 남은 바이트로 담을 수 없는 값이면 오류를 돌려준다.
+    /// (손상된 파일의 거대한 개수가 `Vec::with_capacity`에서 프로세스를 중단시키지 않도록)
+    fn read_count_i32(&mut self, min_elem_size: usize, what: &str) -> Result<usize, String> {
+        let raw = self.read_i32()?;
+        if raw < 0 {
+            return Err(format!("{what} 개수가 음수입니다: {raw}"));
+        }
+        self.check_count(raw as usize, min_elem_size, what)
+    }
+
+    /// 개수 필드(u32)를 읽고 남은 바이트 기준으로 검증한다.
+    fn read_count_u32(&mut self, min_elem_size: usize, what: &str) -> Result<usize, String> {
+        let raw = self.read_u32()? as usize;
+        self.check_count(raw, min_elem_size, what)
+    }
+
+    fn check_count(&self, count: usize, min_elem_size: usize, what: &str) -> Result<usize, String> {
+        let remaining = self.data.len().saturating_sub(self.pos);
+        match count.checked_mul(min_elem_size.max(1)) {
+            Some(need) if need <= remaining => Ok(count),
+            _ => Err(format!(
+                "{what} 개수가 남은 데이터보다 큽니다: {count} (남은 {remaining} 바이트)"
+            )),
+        }
+    }
+
     fn read_u64(&mut self) -> Result<u64, String> {
         let b = self.read_bytes(8)?;
         Ok(if self.big_endian {
@@ -240,11 +270,35 @@ fn decompress_block(
     match comp_type {
         0 => Ok(compressed.to_vec()),
         1 => {
-            let mut out = Vec::with_capacity(uncompressed_size);
+            // UnityFS LZMA 블록은 5바이트 props 뒤에 바로 원시 스트림이 오고, .lzma 파일 헤더의
+            // 8바이트 압축 해제 크기 필드가 없다. 크기는 블록 정보에서 받은 값을 넘겨준다.
+            let mut out = Vec::new();
+            out.try_reserve_exact(uncompressed_size).map_err(|e| {
+                format!("LZMA 출력 버퍼 할당 실패 ({uncompressed_size} 바이트): {e}")
+            })?;
             let mut cursor = Cursor::new(compressed);
-            lzma_rs::lzma_decompress(&mut cursor, &mut out)
+            let options = lzma_rs::decompress::Options {
+                unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(
+                    uncompressed_size as u64,
+                )),
+                ..Default::default()
+            };
+            lzma_rs::lzma_decompress_with_options(&mut cursor, &mut out, &options)
                 .map_err(|e| format!("LZMA 압축 해제 실패: {e}"))?;
+            if out.len() != uncompressed_size {
+                return Err(format!(
+                    "LZMA 압축 해제 크기 불일치: {} / {uncompressed_size}",
+                    out.len()
+                ));
+            }
             Ok(out)
+        }
+        // LZ4 최대 압축률(약 255:1)을 넘는 크기는 손상된 블록 정보로 보고 할당 전에 거부한다.
+        2 | 3 if uncompressed_size > compressed.len().saturating_mul(255).saturating_add(64) => {
+            Err(format!(
+                "LZ4 블록 크기가 비정상입니다: {} → {uncompressed_size}",
+                compressed.len()
+            ))
         }
         2 | 3 => lz4_flex::block::decompress(compressed, uncompressed_size)
             .map_err(|e| format!("LZ4 압축 해제 실패: {e}")),
@@ -371,7 +425,7 @@ impl UnityBundle {
         let info_bytes = decompress_block(&info_comp, uncomp_info_size, comp_type)?;
         let mut ir = BinReader::new(&info_bytes, true);
         let _hash = ir.read_bytes(16)?;
-        let block_count = ir.read_u32()? as usize;
+        let block_count = ir.read_count_u32(10, "블록")?;
 
         let mut blocks = Vec::with_capacity(block_count);
         let mut cur_uncomp = 0u64;
@@ -389,9 +443,14 @@ impl UnityBundle {
             });
             cur_uncomp += u_sz as u64;
             cur_comp += c_sz as u64;
+            if cur_comp > file_len {
+                return Err(format!(
+                    "블록 정보가 파일 크기를 넘습니다: {cur_comp} > {file_len}"
+                ));
+            }
         }
 
-        let dir_count = ir.read_u32()? as usize;
+        let dir_count = ir.read_count_u32(21, "디렉터리 엔트리")?;
         let mut entries = Vec::with_capacity(dir_count);
         for _ in 0..dir_count {
             let offset = ir.read_u64()?;
@@ -411,7 +470,11 @@ impl UnityBundle {
             .map(|e| e.offset + e.size)
             .unwrap_or(cur_uncomp);
 
-        let mut data = Vec::with_capacity(needed_end.min(cur_uncomp) as usize);
+        // 블록 정보의 크기는 손상될 수 있으므로 할당 실패를 오류로 돌려준다 (중단 대신).
+        let mut data = Vec::new();
+        let want = usize::try_from(needed_end.min(cur_uncomp)).unwrap_or(usize::MAX);
+        data.try_reserve(want)
+            .map_err(|e| format!("번들 데이터 버퍼 할당 실패 ({want} 바이트): {e}"))?;
         let mut comp_buf = Vec::new();
         for blk in &blocks {
             if (data.len() as u64) >= needed_end {
@@ -474,7 +537,10 @@ impl UnityBundle {
 
         let mut f = File::open(&self.file_path)
             .map_err(|e| format!("번들 스트리밍 열기 실패: {e}"))?;
-        let mut out = Vec::with_capacity(size as usize);
+        let mut out = Vec::new();
+        let want = usize::try_from(size).unwrap_or(usize::MAX);
+        out.try_reserve(want)
+            .map_err(|e| format!("스트리밍 버퍼 할당 실패 ({want} 바이트): {e}"))?;
         let mut comp_buf = Vec::new();
 
         for blk in &self.blocks[start_idx..] {
@@ -682,7 +748,7 @@ impl SerializedFileIndex {
         let _target_platform = r.read_i32()?;
         let enable_type_tree = r.read_u8()? != 0;
 
-        let type_count = r.read_i32()? as usize;
+        let type_count = r.read_count_i32(20, "SerializedType")?;
         let mut types = Vec::with_capacity(type_count);
         for _ in 0..type_count {
             let class_id = r.read_i32()?;
@@ -695,8 +761,8 @@ impl SerializedFileIndex {
 
             let mut nodes = Vec::new();
             if enable_type_tree {
-                let node_count = r.read_i32()? as usize;
-                let str_buf_size = r.read_i32()? as usize;
+                let node_count = r.read_count_i32(24, "TypeTree 노드")?;
+                let str_buf_size = r.read_count_i32(1, "TypeTree 문자열 버퍼")?;
                 let mut raw_nodes = Vec::with_capacity(node_count);
                 for _ in 0..node_count {
                     let _ver = r.read_u16()?;
@@ -722,14 +788,14 @@ impl SerializedFileIndex {
                     });
                 }
                 if version >= 21 {
-                    let dep_count = r.read_i32()? as usize;
+                    let dep_count = r.read_count_i32(4, "타입 의존성")?;
                     let _deps = r.read_bytes(dep_count * 4)?;
                 }
             }
             types.push(SerializedType { class_id, nodes });
         }
 
-        let obj_count = r.read_i32()? as usize;
+        let obj_count = r.read_count_i32(20, "오브젝트")?;
         let mut objects = Vec::with_capacity(obj_count);
         let mut path_id_map = HashMap::with_capacity(obj_count);
         for idx in 0..obj_count {
@@ -872,4 +938,44 @@ fn read_node(
         r.align4();
     }
     Ok((val, end))
+}
+
+#[cfg(test)]
+mod lzma_block_tests {
+    use super::*;
+
+    /// lzma-rs로 압축한 .lzma(13바이트 헤더)에서 8바이트 크기 필드를 빼 UnityFS 블록 배치(5바이트 props + 원시 스트림)를 만든다.
+    fn unity_lzma_block(plain: &[u8]) -> Vec<u8> {
+        let mut lzma = Vec::new();
+        let options = lzma_rs::compress::Options {
+            unpacked_size: lzma_rs::compress::UnpackedSize::WriteToHeader(Some(plain.len() as u64)),
+        };
+        lzma_rs::lzma_compress_with_options(&mut Cursor::new(plain), &mut lzma, &options).unwrap();
+        let mut block = lzma[..5].to_vec();
+        block.extend_from_slice(&lzma[13..]);
+        block
+    }
+
+    #[test]
+    fn unityfs_lzma_block_without_size_header_round_trips() {
+        let plain: Vec<u8> = (0..50_000u32)
+            .flat_map(|i| ((i * 7919) % 251).to_le_bytes())
+            .collect();
+        let block = unity_lzma_block(&plain);
+        let out = decompress_block(&block, plain.len(), 1).expect("UnityFS LZMA 블록 해제");
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn corrupt_sizes_return_errors_instead_of_aborting() {
+        assert!(decompress_block(&[0u8; 16], usize::MAX / 2, 2).is_err());
+        let mut r = BinReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0], false);
+        assert!(r.read_count_i32(4, "test").is_err());
+        let mut r = BinReader::new(&[0x10, 0x00, 0x00, 0x00, 0, 0, 0, 0], false);
+        assert!(r.read_count_i32(4, "test").is_err());
+        let mut r = BinReader::new(&[0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0], false);
+        assert_eq!(r.read_count_i32(4, "test"), Ok(1));
+        let mut r = BinReader::new(&[1, 2, 3], false);
+        assert!(r.read_bytes(usize::MAX).is_err());
+    }
 }
