@@ -13,7 +13,7 @@
 ## 차트 파싱 · BMS 역변환 · 미디어 추출
 - **인덱싱 (`src-tauri/src/bundle_service.rs`):** `AssetBundle.m_Container`의 `Assets/_track/<ID>/...` 항목을 `rayon` 병렬로 그룹화하여 119곡 / 355개 차트를 약 `38 ms`(웜 캐시)에 인덱싱한다.
 - **차트 파싱:** SonicBloom Koreography(`Koreography` + `KoreographyTrackBase` `mEventList`)에서 9개 레인(`hihat_1~4`, `kick_left/right`, `snare_left/right`, `drop`)을 읽는다. `mTempoSections`가 기본값(120 BPM 단일 섹션)이면 `beat` 트랙 박자선 간격 중앙값으로 실제 BPM을 복원하며, `EndSample > StartSample && (EndTimeSec - TimeSec) > 0.15` 초과 이벤트만 홀드 노트로 분류한다.
-- **BMS 규격 (`src-tauri/src/bms_exporter.rs`):** `#BMSEDITER_PROFILE deflate` (`16, 11, 12, 13, 14` 채널, 동일 틱 중첩 시 `26/21/22/23/24` 오버플로, `#WAV01~09` 단노트, `#WAV0A~0P` 홀드 쌍, `#BPM01..` 확장 변속, 192틱 마디 GCD 압축).
+- **BMS 규격 (`src-tauri/src/bms_exporter.rs`):** `#BMSEDITER_PROFILE deflate` (`16, 11, 12, 13, 14` 채널, 동일 틱 중첩 시 `26/21/22/23/24` 오버플로, `#WAV01~09` 단노트, `#WAV0A~0P` 홀드 쌍, `#BPM01..` 확장 변속, 192틱 마디 GCD 압축). 첫 TempoSection 기준 `#BMSEDITER_OFFSET`을 쓰고, 홀드는 머리·꼬리를 같은 채널에 두며, 겹친 칸은 덮어쓰지 않고 384/768 세분화로 보존한다(README의 "BMS 출력 규칙" 참고).
 - **음원·커버 일괄 추출 (`src-tauri/src/media_exporter.rs`):** `rayon` 병렬로 곡별 `<ID>_<Title>` 폴더에 전 난이도 `.bms`, `music.{ogg|mp3|wav|flac}`(FFmpeg FSB5 변환), `cover.png`(상하 반전 RGBA → PNG), `info.json`을 저장한다.
 
 ## 프론트엔드 & Tauri 설정

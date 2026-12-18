@@ -22,6 +22,20 @@ It is a port of `deflate-bms-viewer` (built with C#/.NET 10 + Avalonia) to **Tau
 - `#BPM01`.. extended BPM changes
 - Notes are placed at 192 ticks per measure, then reduced by the greatest common divisor.
 
+## BMS Output Rules
+- **Offset:** The audio time of the first TempoSection's `startSample` (the sample the parser uses as measure 0) divided by the sample rate is used (same as the parser's time model). For songs whose BPM is rebuilt from the `beat` track, measure 0 is audio 0 s. Calling that time `T0` seconds, `#BMSEDITER_OFFSET <-T0×1000>` (ms, up to 4 decimals, omitted when 0) is written right below `#BMSEDITER_PROFILE`. The editor treats chart time = audio time + ms/1000, so chart time − audio time is the same for every note. If notes come before measure 0, whole lead-in measures are added and folded into the offset.
+- **Collisions:** events that land on the same channel and slot are never overwritten. Only a measure line that collides, or whose positions 192 divisions would round, is refined to 384 or 768 divisions; if they still collide at 768 (simultaneous notes, hold end = next hold start), the hold end marker stays in place and the other event moves to a free slot 1/768 measure away. Only when no slot is free are events merged, and the count is shown as a warning.
+- **1P/2P channels:** a tap moves to 2P only when its 1P slot is taken and the 2P slot is free. A hold picks its channel once, checking both the head and tail ticks and other holds on that channel, so a hold is never split between 1P and 2P. If both channels are blocked it stays on 1P and follows the collision rule above.
+- **BPM table:** values equal to 1e-6 are merged and written as `#BPM01`..`#BPMFF` (255 entries). Changes that do not fit are counted in a warning.
+- **Warnings and errors:** conversion warnings appear in the yellow box on the BMS tab and in the export log; charts that failed to load appear in a red box and the status bar with the reason.
+- **File names:** forbidden characters (`<>:"/\|?*`) and control characters become `_`, names are cut to 120 characters and trailing spaces/dots are removed. `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` and `LPT1`–`LPT9` (any case, with or without extension) get a `_`, and duplicate names within one export get a number.
+
+## Known Limitations
+- For songs whose BPM is rebuilt from the `beat` track, the beat phase (where the first beat falls) is unknown, so measure 0 is placed at audio 0 s. Such songs get no offset line, and bar lines may not match the music (note timing itself is kept).
+- Events moved by 1/768 measure differ from their true position by up to about 1/768 measure (about 2.6 ms at 120 BPM).
+- If there are more than 255 distinct BPM values, the extra changes are not written; only a warning is shown.
+- Sync has not yet been verified against the actual game audio.
+
 ## Tech Stack
 - Tauri 2 (`tauri-plugin-dialog`)
 - Rust: `rayon`, `lz4_flex`, `lzma-rs`, `texture2ddecoder`, `png`
