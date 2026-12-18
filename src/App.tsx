@@ -58,6 +58,7 @@ export default function App() {
   const [includeCover, setIncludeCover] = useState(true);
   const [includeInfo, setIncludeInfo] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [savingBms, setSavingBms] = useState(false);
   const [batchResult, setBatchResult] = useState<ExtractBatchResult | null>(null);
   const [lastExportRoot, setLastExportRoot] = useState<string>("");
 
@@ -121,7 +122,13 @@ export default function App() {
     try {
       const res = await invoke<SongDetailResponse>("load_song_detail", { songId });
       setDetail(res);
-      setStatus(`곡 ${songId} 로드 완료 (${res.charts.length}개 난이도, ${res.loadMs} ms)`);
+      if (res.chartErrors.length > 0) {
+        setStatus(
+          `곡 ${songId}: ${res.chartErrors.length}개 차트를 읽지 못했습니다: ${res.chartErrors.join(" / ")}`,
+        );
+      } else {
+        setStatus(`곡 ${songId} 로드 완료 (${res.charts.length}개 난이도, ${res.loadMs} ms)`);
+      }
     } catch (e) {
       setStatus(`곡 로드 실패: ${String(e)}`);
     } finally {
@@ -202,14 +209,15 @@ export default function App() {
   }
 
   async function saveBmsFile() {
-    if (!selectedSong || !currentChart) return;
-    const target = await save({
-      title: "BMS 파일 저장",
-      defaultPath: `${selectedSong.id}_${currentChart.name}.bms`,
-      filters: [{ name: "BMS Chart", extensions: ["bms"] }],
-    });
-    if (!target) return;
+    if (!selectedSong || !currentChart || savingBms) return;
+    setSavingBms(true);
     try {
+      const target = await save({
+        title: "BMS 파일 저장",
+        defaultPath: `${selectedSong.id}_${currentChart.name}.bms`,
+        filters: [{ name: "BMS Chart", extensions: ["bms"] }],
+      });
+      if (!target) return;
       const bytes = await invoke<number>("save_text_file", {
         path: target,
         content: currentChart.bmsText,
@@ -217,6 +225,8 @@ export default function App() {
       setStatus(`BMS 저장 완료: ${target} (${bytes.toLocaleString()} B)`);
     } catch (e) {
       setStatus(`BMS 저장 실패: ${String(e)}`);
+    } finally {
+      setSavingBms(false);
     }
   }
 
@@ -440,7 +450,11 @@ export default function App() {
                 <button className="btn" onClick={copyBms}>
                   <Copy size={13} /> 복사
                 </button>
-                <button className="btn btn-primary" onClick={saveBmsFile}>
+                <button
+                  className="btn btn-primary"
+                  onClick={saveBmsFile}
+                  disabled={exporting || savingBms}
+                >
                   <Save size={13} /> .bms 저장
                 </button>
               </div>
@@ -449,6 +463,12 @@ export default function App() {
 
           {activeTab === "bms" && (
             <div className="tab-body">
+              {!detailLoading && detail && detail.chartErrors.length > 0 && (
+                <div className="notice-box notice-error">
+                  {detail.chartErrors.length}개 차트를 읽지 못했습니다:
+                  {detail.chartErrors.map((err) => `\n· ${err}`).join("")}
+                </div>
+              )}
               {detailLoading ? (
                 <div className="empty-state">
                   <Loader2 size={18} className="spin" style={{ marginRight: 8 }} /> 차트 파싱 중...
@@ -464,6 +484,7 @@ export default function App() {
                           onClick={() => setSelectedChartIdx(idx)}
                         >
                           [{c.difficulty}] {c.name}
+                          {c.bmsWarnings.length > 0 ? " · 경고" : ""}
                         </button>
                       ))}
                     </div>
@@ -484,6 +505,9 @@ export default function App() {
                       레인 <strong>{currentChart.laneNames.length}</strong> ({currentChart.sampleRate}Hz)
                     </span>
                   </div>
+                  {currentChart.bmsWarnings.length > 0 && (
+                    <div className="notice-box">{currentChart.bmsWarnings.join("\n")}</div>
+                  )}
                   <pre className="bms-viewer">{currentChart.bmsText}</pre>
                 </>
               ) : (
