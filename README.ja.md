@@ -8,7 +8,7 @@
 C#/.NET 10 + Avalonia で作られた `deflate-bms-viewer` を **Tauri v2 + Rust + React** に移植したバージョンです。
 
 ## 主な機能
-- `DEFLATE_Data\StreamingAssets\aa\StandaloneWindows64\defaultlocalgroup_assets_all_*.bundle`（約 1 GB のバンドル 1 つ）を読み込みます。ファイル全体をメモリに載せず、必要な区間だけを展開して読み込みます。
+- `DEFLATE_Data\StreamingAssets\aa\StandaloneWindows64\` 配下の Addressables バンドルを `defaultlocalgroup_assets__track_*.bundle`（Build `27472588` 分割バンドル、約 895 MiB）→ `defaultlocalgroup_assets_all_*.bundle`（旧単一バンドル）→ `*track*.bundle` → `*.bundle` の順に探索し、楽曲が見つかった最初のバンドルを読み込みます。ファイル全体をメモリに載せず、必要な区間だけを展開して読み込みます。
 - `AssetBundle.m_Container` の `Assets/_track/<ID>/...` 項目を楽曲ごとにまとめます。
 - SonicBloom Koreography 譜面から 9 つのレーン（`hihat_1~4`、`kick_left/right`、`snare_left/right`、`drop`）を読み込み、ホールドノーツを区別します。テンポ情報が既定値（120 BPM）の場合は、`beat` トラックの間隔から実際の BPM を再計算します。
 - 譜面を `#BMSEDITER_PROFILE deflate` 仕様の `.bms` に戻します。

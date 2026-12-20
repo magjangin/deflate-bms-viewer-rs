@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -63,26 +63,37 @@ export default function App() {
   const [lastExportRoot, setLastExportRoot] = useState<string>("");
 
   const [status, setStatus] = useState("초기화 중...");
+  const scanReqRef = useRef(0);
+  const detailReqRef = useRef(0);
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const [defPath, ff] = await invoke<[string, string | null]>("get_default_paths");
+        if (cancelled) return;
         setGamePath(defPath);
         setFfmpegPath(ff);
         await scanLibrary(defPath);
       } catch (e) {
-        setStatus(`초기화 오류: ${String(e)}`);
+        if (!cancelled) setStatus(`초기화 오류: ${String(e)}`);
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function scanLibrary(targetPath?: string) {
     const p = targetPath ?? gamePath;
+    const reqId = ++scanReqRef.current;
+    detailReqRef.current += 1;
     setLoading(true);
+    setDetailLoading(false);
     setStatus("번들 메타데이터 인덱싱 중...");
     try {
       const res = await invoke<IndexResponse>("load_library", { path: p });
+      if (reqId !== scanReqRef.current) return;
       setGamePath(res.gameRoot);
       setBundlePath(res.bundlePath);
       setSongs(res.songs);
@@ -91,36 +102,48 @@ export default function App() {
       setCheckedIds(new Set());
       setSelectedSongId(null);
       setDetail(null);
+      setSelectedChartIdx(0);
       setStatus(`${res.totalSongs}곡 / 차트 ${res.totalCharts}개 인덱싱 완료 (${res.durationMs} ms)`);
       if (res.songs.length > 0) {
         selectSong(res.songs[0].id);
       }
     } catch (e) {
-      setStatus(`스캔 실패: ${String(e)}`);
+      if (reqId === scanReqRef.current) {
+        setStatus(`스캔 실패: ${String(e)}`);
+      }
     } finally {
-      setLoading(false);
+      if (reqId === scanReqRef.current) {
+        setLoading(false);
+      }
     }
   }
 
   async function pickGameFolder() {
-    const picked = await open({
-      directory: true,
-      multiple: false,
-      title: "DEFLATE 게임 폴더 선택",
-    });
-    if (typeof picked === "string" && picked) {
-      setGamePath(picked);
-      await scanLibrary(picked);
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "DEFLATE 게임 폴더 선택",
+      });
+      if (typeof picked === "string" && picked) {
+        setGamePath(picked);
+        await scanLibrary(picked);
+      }
+    } catch (e) {
+      setStatus(`폴더 선택 실패: ${String(e)}`);
     }
   }
 
   async function selectSong(songId: string) {
+    const reqId = ++detailReqRef.current;
     setSelectedSongId(songId);
+    setDetail(null);
     setDetailLoading(true);
     setSelectedChartIdx(0);
     setStatus(`곡 ${songId} 차트 및 커버 로드 중...`);
     try {
       const res = await invoke<SongDetailResponse>("load_song_detail", { songId });
+      if (reqId !== detailReqRef.current) return;
       setDetail(res);
       if (res.chartErrors.length > 0) {
         setStatus(
@@ -130,9 +153,14 @@ export default function App() {
         setStatus(`곡 ${songId} 로드 완료 (${res.charts.length}개 난이도, ${res.loadMs} ms)`);
       }
     } catch (e) {
-      setStatus(`곡 로드 실패: ${String(e)}`);
+      if (reqId === detailReqRef.current) {
+        setDetail(null);
+        setStatus(`곡 로드 실패: ${String(e)}`);
+      }
     } finally {
-      setDetailLoading(false);
+      if (reqId === detailReqRef.current) {
+        setDetailLoading(false);
+      }
     }
   }
 
@@ -231,12 +259,18 @@ export default function App() {
   }
 
   async function runExport(ids: string[]) {
-    if (ids.length === 0) return;
-    const outDir = await open({
-      directory: true,
-      multiple: false,
-      title: `추출할 상위 폴더 선택 (${ids.length}곡)`,
-    });
+    if (exporting || ids.length === 0) return;
+    let outDir: string | string[] | null;
+    try {
+      outDir = await open({
+        directory: true,
+        multiple: false,
+        title: `추출할 상위 폴더 선택 (${ids.length}곡)`,
+      });
+    } catch (e) {
+      setStatus(`출력 폴더 선택 실패: ${String(e)}`);
+      return;
+    }
     if (typeof outDir !== "string" || !outDir) return;
 
     setExporting(true);
@@ -370,7 +404,10 @@ export default function App() {
                   </div>
                   <div className="badge-group">
                     {s.charts.map((c) => (
-                      <span key={c.name} className={diffBadgeClass(c.difficulty)}>
+                      <span
+                        key={`${c.difficulty}-${c.containerPath}`}
+                        className={diffBadgeClass(c.difficulty)}
+                      >
                         {c.difficulty}
                       </span>
                     ))}
@@ -479,7 +516,7 @@ export default function App() {
                     <div className="cat-pills">
                       {detail.charts.map((c, idx) => (
                         <button
-                          key={c.name}
+                          key={`${c.difficulty}-${c.name}-${idx}`}
                           className={`pill ${idx === selectedChartIdx ? "active" : ""}`}
                           onClick={() => setSelectedChartIdx(idx)}
                         >
@@ -609,8 +646,8 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {batchResult.results.map((r) => (
-                        <tr key={r.songId}>
+                      {batchResult.results.map((r, idx) => (
+                        <tr key={`${r.songId}-${idx}`}>
                           <td>
                             {r.songId} - {r.title}
                           </td>

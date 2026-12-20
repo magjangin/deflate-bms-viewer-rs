@@ -8,7 +8,7 @@ A standalone bundle viewer for **DEFLATE** that extracts BMS, audio and cover ar
 It is a port of `deflate-bms-viewer` (built with C#/.NET 10 + Avalonia) to **Tauri v2 + Rust + React**.
 
 ## Features
-- Reads `DEFLATE_Data\StreamingAssets\aa\StandaloneWindows64\defaultlocalgroup_assets_all_*.bundle` (a single bundle of about 1 GB). Instead of loading the whole file into memory, it decompresses and reads only the sections it needs.
+- Searches Addressables bundles under `DEFLATE_Data\StreamingAssets\aa\StandaloneWindows64\` in priority order: `defaultlocalgroup_assets__track_*.bundle` (Build `27472588` split bundle, ~895 MiB) → `defaultlocalgroup_assets_all_*.bundle` (legacy single bundle) → `*track*.bundle` → `*.bundle`, picking the first bundle that contains songs. Instead of loading the whole file into memory, it decompresses and reads only the sections it needs.
 - Groups the `Assets/_track/<ID>/...` entries in `AssetBundle.m_Container` by song.
 - Reads the 9 lanes (`hihat_1~4`, `kick_left/right`, `snare_left/right`, `drop`) from SonicBloom Koreography charts and distinguishes hold notes. When the tempo info is the default (120 BPM), it recalculates the actual BPM from the spacing of the `beat` track.
 - Converts charts back to `.bms` in the `#BMSEDITER_PROFILE deflate` format.

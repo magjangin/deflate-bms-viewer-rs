@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::io::Cursor;
@@ -71,10 +71,10 @@ impl BundleSession {
     }
 }
 
-pub fn find_main_bundle(input_path: &str) -> Option<PathBuf> {
+pub fn find_bundle_candidates(input_path: &str) -> Vec<PathBuf> {
     let trimmed = input_path.trim();
     if trimmed.is_empty() {
-        return None;
+        return Vec::new();
     }
     let p = PathBuf::from(trimmed);
     if p.is_file()
@@ -83,10 +83,10 @@ pub fn find_main_bundle(input_path: &str) -> Option<PathBuf> {
             .map(|e| e.eq_ignore_ascii_case("bundle"))
             .unwrap_or(false)
     {
-        return Some(p);
+        return vec![p];
     }
     if !p.is_dir() {
-        return None;
+        return Vec::new();
     }
 
     let aa_dir = p
@@ -96,8 +96,10 @@ pub fn find_main_bundle(input_path: &str) -> Option<PathBuf> {
         .join("StandaloneWindows64");
     let search_dir = if aa_dir.is_dir() { aa_dir } else { p };
 
-    let mut default_group: Vec<(PathBuf, u64)> = Vec::new();
-    let mut all_bundles: Vec<(PathBuf, u64)> = Vec::new();
+    let mut tier_track_default: Vec<(PathBuf, u64)> = Vec::new();
+    let mut tier_all_default: Vec<(PathBuf, u64)> = Vec::new();
+    let mut tier_track_any: Vec<(PathBuf, u64)> = Vec::new();
+    let mut tier_other: Vec<(PathBuf, u64)> = Vec::new();
 
     if let Ok(rd) = fs::read_dir(&search_dir) {
         for entry in rd.flatten() {
@@ -114,19 +116,68 @@ pub fn find_main_bundle(input_path: &str) -> Option<PathBuf> {
                 continue;
             }
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if name.starts_with("defaultlocalgroup_assets_all_") {
-                default_group.push((path.clone(), len));
+            if name.starts_with("defaultlocalgroup_assets__track_") {
+                tier_track_default.push((path, len));
+            } else if name.starts_with("defaultlocalgroup_assets_all_") {
+                tier_all_default.push((path, len));
+            } else if name.contains("track") {
+                tier_track_any.push((path, len));
+            } else {
+                tier_other.push((path, len));
             }
-            all_bundles.push((path, len));
         }
     }
 
-    default_group.sort_by(|a, b| b.1.cmp(&a.1));
-    if let Some((best, _)) = default_group.first() {
-        return Some(best.clone());
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for mut tier in [tier_track_default, tier_all_default, tier_track_any, tier_other] {
+        tier.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (path, _) in tier {
+            if seen.insert(path.clone()) {
+                candidates.push(path);
+            }
+        }
     }
-    all_bundles.sort_by(|a, b| b.1.cmp(&a.1));
-    all_bundles.first().map(|(best, _)| best.clone())
+    candidates
+}
+
+#[allow(dead_code)]
+pub fn find_main_bundle(input_path: &str) -> Option<PathBuf> {
+    find_bundle_candidates(input_path).into_iter().next()
+}
+
+/// 우선순위 후보 번들을 순서대로 열어 곡이 발견된 첫 번들과 곡 목록을 반환한다.
+pub fn open_library_bundle(input_path: &str) -> Result<(BundleSession, Vec<SongEntry>), String> {
+    let candidates = find_bundle_candidates(input_path);
+    if candidates.is_empty() {
+        return Err(format!("DEFLATE 메인 번들을 찾을 수 없습니다: {input_path}"));
+    }
+
+    let mut first_empty: Option<BundleSession> = None;
+    let mut errors: Vec<String> = Vec::new();
+
+    for candidate in candidates {
+        match BundleSession::open(&candidate) {
+            Ok(session) => {
+                let songs = scan_songs(&session);
+                if !songs.is_empty() {
+                    return Ok((session, songs));
+                }
+                if first_empty.is_none() {
+                    first_empty = Some(session);
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", candidate.display())),
+        }
+    }
+
+    if let Some(session) = first_empty {
+        return Ok((session, Vec::new()));
+    }
+    Err(format!(
+        "DEFLATE 번들을 열 수 없습니다: {}",
+        errors.join(" / ")
+    ))
 }
 
 fn read_asset_bundle_container(session: &BundleSession) -> Vec<(String, i64)> {
@@ -190,8 +241,12 @@ fn derive_title(track_id: &str, audio_rel_path: Option<&str>) -> String {
         return track_id.to_string();
     }
     let stem = file_stem(rel);
-    if stem.len() >= track_id.len() && stem[..track_id.len()].eq_ignore_ascii_case(track_id) {
-        let trimmed = stem[track_id.len()..].trim_start_matches(['_', '-', ' ']);
+    if let Some(rest) = stem
+        .get(..track_id.len())
+        .filter(|p| p.eq_ignore_ascii_case(track_id))
+        .and_then(|_| stem.get(track_id.len()..))
+    {
+        let trimmed = rest.trim_start_matches(['_', '-', ' ']);
         if !trimmed.trim().is_empty() {
             return trimmed.to_string();
         }
@@ -205,12 +260,13 @@ pub fn scan_songs(session: &BundleSession) -> Vec<SongEntry> {
     let mut by_track: HashMap<String, (String, Vec<(String, i64)>)> = HashMap::new();
 
     for (container_path, path_id) in container_items {
-        if container_path.len() <= prefix.len()
-            || !container_path[..prefix.len()].eq_ignore_ascii_case(prefix)
-        {
+        let Some(rest) = container_path
+            .get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .and_then(|_| container_path.get(prefix.len()..))
+        else {
             continue;
-        }
-        let rest = &container_path[prefix.len()..];
+        };
         let Some(slash) = rest.find('/') else {
             continue;
         };
@@ -360,6 +416,10 @@ pub fn scan_songs(session: &BundleSession) -> Vec<SongEntry> {
     songs
 }
 
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
 pub fn load_chart(
     session: &BundleSession,
     song: &SongEntry,
@@ -377,7 +437,7 @@ pub fn load_chart(
     if slot.koreo_path_id != 0 {
         if let Some(kbf) = session.read_object_by_id(slot.koreo_path_id) {
             if let Some(sr) = kbf.get("mSampleRate").and_then(AssetValue::as_i64) {
-                if sr > 0 {
+                if sr > 0 && sr <= i32::MAX as i64 {
                     sample_rate = sr as i32;
                 }
             }
@@ -391,20 +451,25 @@ pub fn load_chart(
             {
                 let mut raw_sections: Vec<(i32, f64, i32)> = Vec::new();
                 for ts in tempo_arr {
-                    let start_sample = ts
-                        .get("startSample")
-                        .and_then(AssetValue::as_i64)
-                        .unwrap_or(0) as i32;
+                    let start_sample = clamp_i32(
+                        ts.get("startSample")
+                            .and_then(AssetValue::as_i64)
+                            .unwrap_or(0),
+                    );
                     let spb = ts
                         .get("samplesPerBeat")
                         .and_then(AssetValue::as_f64)
                         .unwrap_or(0.0);
-                    let bpm_measure = ts
-                        .get("beatsPerMeasure")
-                        .and_then(AssetValue::as_i64)
-                        .unwrap_or(4) as i32;
-                    if spb > 0.0 {
-                        raw_sections.push((start_sample, spb, bpm_measure));
+                    let bpm_measure = clamp_i32(
+                        ts.get("beatsPerMeasure")
+                            .and_then(AssetValue::as_i64)
+                            .unwrap_or(4),
+                    );
+                    if spb.is_finite() && spb > 0.0 {
+                        let bpm = 60.0 * (sample_rate as f64) / spb;
+                        if bpm.is_finite() && bpm > 0.0 {
+                            raw_sections.push((start_sample, spb, bpm_measure));
+                        }
                     }
                 }
                 raw_sections.sort_by_key(|x| x.0);
@@ -413,7 +478,7 @@ pub fn load_chart(
                 for (i, &(start_sample, spb, _)) in raw_sections.iter().enumerate() {
                     if i > 0 {
                         let prev = raw_sections[i - 1];
-                        let delta_samples = (start_sample - prev.0) as f64;
+                        let delta_samples = (start_sample as i64 - prev.0 as i64) as f64;
                         cum_measure += delta_samples / (prev.1 * 4.0);
                     }
                     let bpm = 60.0 * (sample_rate as f64) / spb;
@@ -445,6 +510,17 @@ pub fn load_chart(
                     }
                 }
             }
+        } else if slot.split_track_path_ids.is_empty() {
+            return Err(format!(
+                "Koreography 에셋(PathID={})을 읽지 못했습니다.",
+                slot.koreo_path_id
+            ));
+        } else {
+            let _ = writeln!(
+                raw_sb,
+                "Warning: Koreography asset could not be read (PathID={}), using split tracks",
+                slot.koreo_path_id
+            );
         }
     }
 
@@ -464,15 +540,34 @@ pub fn load_chart(
         }
     }
 
+    // 각 KoreographyTrack을 한 번만 역직렬화해 BPM 추정과 노트 추출에서 재사용한다.
+    let mut loaded_tracks: Vec<(Option<String>, i64, Option<AssetValue>)> =
+        Vec::with_capacity(track_path_ids.len());
+    for (hint_lane, pid) in track_path_ids {
+        let obj = session.read_object_by_id(pid);
+        loaded_tracks.push((hint_lane, pid, obj));
+    }
+
     // 1-b. mTempoSections가 기본값(120 BPM 단일 섹션)인 경우 beat 트랙에서 실제 BPM 복원
     if bpm_events.len() == 1 && (bpm_events[0].bpm - 120.0).abs() < 0.01 {
-        let mut beat_pid = slot.split_track_path_ids.get("beat").copied().unwrap_or(0);
-        if beat_pid == 0 {
-            for &(_, pid) in &track_path_ids {
-                if let Some(tbf) = session.read_object_by_id(pid) {
+        let split_beat_pid = slot
+            .split_track_path_ids
+            .get("beat")
+            .copied()
+            .filter(|&id| id != 0);
+        let loaded_beat_obj = split_beat_pid
+            .and_then(|id| loaded_tracks.iter().find(|(_, pid, _)| *pid == id))
+            .and_then(|(_, _, obj)| obj.as_ref());
+        let owned_beat_obj = split_beat_pid
+            .filter(|&id| loaded_tracks.iter().all(|(_, pid, _)| *pid != id))
+            .and_then(|id| session.read_object_by_id(id));
+        let mut beat_obj: Option<&AssetValue> = loaded_beat_obj.or(owned_beat_obj.as_ref());
+        if beat_obj.is_none() {
+            for (_, _, obj) in &loaded_tracks {
+                if let Some(tbf) = obj.as_ref() {
                     if let Some(eid) = tbf.get("mEventID").and_then(AssetValue::as_str) {
                         if eid.eq_ignore_ascii_case("beat") {
-                            beat_pid = pid;
+                            beat_obj = Some(tbf);
                             break;
                         }
                     }
@@ -480,32 +575,33 @@ pub fn load_chart(
             }
         }
 
-        if beat_pid != 0 {
-            if let Some(bbf) = session.read_object_by_id(beat_pid) {
-                if let Some(beat_arr) = bbf
-                    .get("mEventList")
-                    .and_then(|v| v.get("Array"))
-                    .and_then(AssetValue::as_array)
-                {
-                    if beat_arr.len() >= 4 {
-                        let mut starts: Vec<i32> = beat_arr
-                            .iter()
-                            .filter_map(|e| e.get("mStartSample").and_then(AssetValue::as_i64))
-                            .map(|v| v as i32)
-                            .collect();
-                        starts.sort_unstable();
+        if let Some(bbf) = beat_obj {
+            if let Some(beat_arr) = bbf
+                .get("mEventList")
+                .and_then(|v| v.get("Array"))
+                .and_then(AssetValue::as_array)
+            {
+                if beat_arr.len() >= 4 {
+                    let mut starts: Vec<i32> = beat_arr
+                        .iter()
+                        .filter_map(|e| e.get("mStartSample").and_then(AssetValue::as_i64))
+                        .map(clamp_i32)
+                        .collect();
+                    starts.sort_unstable();
 
-                        let mut deltas: Vec<i32> = Vec::new();
-                        for i in 1..starts.len() {
-                            let d = starts[i] - starts[i - 1];
-                            if d > sample_rate / 20 {
-                                deltas.push(d);
-                            }
+                    let mut deltas: Vec<i64> = Vec::new();
+                    let min_delta = (sample_rate as i64) / 20;
+                    for i in 1..starts.len() {
+                        let d = starts[i] as i64 - starts[i - 1] as i64;
+                        if d > min_delta {
+                            deltas.push(d);
                         }
-                        if !deltas.is_empty() {
-                            deltas.sort_unstable();
-                            let median_delta = deltas[deltas.len() / 2] as f64;
-                            let mut inferred_bpm = 60.0 * (sample_rate as f64) / median_delta;
+                    }
+                    if !deltas.is_empty() {
+                        deltas.sort_unstable();
+                        let median_delta = deltas[deltas.len() / 2] as f64;
+                        let mut inferred_bpm = 60.0 * (sample_rate as f64) / median_delta;
+                        if inferred_bpm.is_finite() && inferred_bpm > 0.0 {
                             while inferred_bpm < 65.0 {
                                 inferred_bpm *= 2.0;
                             }
@@ -514,17 +610,23 @@ pub fn load_chart(
                             }
                             let rounded_bpm = (inferred_bpm * 100.0).round() / 100.0;
                             let spb = 60.0 * (sample_rate as f64) / rounded_bpm;
-                            bpm_events[0] = BpmEvent {
-                                time_sec: 0.0,
-                                measure_beat: 0.0,
-                                bpm: rounded_bpm,
-                                start_sample: 0,
-                                samples_per_beat: spb,
-                            };
-                            let _ = writeln!(
-                                raw_sb,
-                                "Inferred BPM from beat track: {rounded_bpm:.2} (medianDelta={median_delta:.1} samples)"
-                            );
+                            if rounded_bpm.is_finite()
+                                && rounded_bpm > 0.0
+                                && spb.is_finite()
+                                && spb > 0.0
+                            {
+                                bpm_events[0] = BpmEvent {
+                                    time_sec: 0.0,
+                                    measure_beat: 0.0,
+                                    bpm: rounded_bpm,
+                                    start_sample: 0,
+                                    samples_per_beat: spb,
+                                };
+                                let _ = writeln!(
+                                    raw_sb,
+                                    "Inferred BPM from beat track: {rounded_bpm:.2} (medianDelta={median_delta:.1} samples)"
+                                );
+                            }
                         }
                     }
                 }
@@ -541,7 +643,7 @@ pub fn load_chart(
                 break;
             }
         }
-        let delta_samples = (sample - active.start_sample) as f64;
+        let delta_samples = (sample as i64 - active.start_sample as i64) as f64;
         active.measure_beat + delta_samples / (active.samples_per_beat * 4.0)
     };
 
@@ -549,8 +651,9 @@ pub fn load_chart(
     let mut notes: Vec<ParsedNote> = Vec::new();
     let mut used_lanes: BTreeSet<String> = BTreeSet::new();
 
-    for (hint_lane, pid) in &track_path_ids {
-        let Some(tbf) = session.read_object_by_id(*pid) else {
+    for (hint_lane, pid, obj) in &loaded_tracks {
+        let Some(tbf) = obj.as_ref() else {
+            let _ = writeln!(raw_sb, "Warning: Track could not be read (PathID={pid})");
             continue;
         };
         let raw_event_id = tbf
@@ -587,14 +690,16 @@ pub fn load_chart(
         };
 
         for ev in events {
-            let start_sample = ev
-                .get("mStartSample")
-                .and_then(AssetValue::as_i64)
-                .unwrap_or(0) as i32;
-            let mut end_sample = ev
-                .get("mEndSample")
-                .and_then(AssetValue::as_i64)
-                .unwrap_or(start_sample as i64) as i32;
+            let start_sample = clamp_i32(
+                ev.get("mStartSample")
+                    .and_then(AssetValue::as_i64)
+                    .unwrap_or(0),
+            );
+            let mut end_sample = clamp_i32(
+                ev.get("mEndSample")
+                    .and_then(AssetValue::as_i64)
+                    .unwrap_or(start_sample as i64),
+            );
             if end_sample < start_sample {
                 end_sample = start_sample;
             }
@@ -659,11 +764,11 @@ pub fn extract_cover_png(session: &BundleSession, song: &SongEntry) -> Option<Ve
         session.sf_index.read_object(sf_bytes, info).ok()?
     } else if info.class_id == CLASS_SPRITE {
         let sprite_bf = session.sf_index.read_object(sf_bytes, info).ok()?;
-        let tex_pid = sprite_bf
-            .get("m_RD")
-            .and_then(|rd| rd.get("texture"))
-            .and_then(|t| t.get("m_PathID"))
-            .and_then(AssetValue::as_i64)?;
+        let tex_ref = sprite_bf.get("m_RD").and_then(|rd| rd.get("texture"))?;
+        if tex_ref.get("m_FileID").and_then(AssetValue::as_i64).unwrap_or(0) != 0 {
+            return None;
+        }
+        let tex_pid = tex_ref.get("m_PathID").and_then(AssetValue::as_i64)?;
         if tex_pid == 0 {
             return None;
         }
@@ -672,12 +777,14 @@ pub fn extract_cover_png(session: &BundleSession, song: &SongEntry) -> Option<Ve
         return None;
     };
 
-    let width = tex_bf.get("m_Width").and_then(AssetValue::as_i64)? as usize;
-    let height = tex_bf.get("m_Height").and_then(AssetValue::as_i64)? as usize;
+    let width_i64 = tex_bf.get("m_Width").and_then(AssetValue::as_i64)?;
+    let height_i64 = tex_bf.get("m_Height").and_then(AssetValue::as_i64)?;
     let fmt = tex_bf.get("m_TextureFormat").and_then(AssetValue::as_i64)? as i32;
-    if width == 0 || height == 0 {
+    if width_i64 <= 0 || height_i64 <= 0 || width_i64 > 16384 || height_i64 > 16384 {
         return None;
     }
+    let width = width_i64 as usize;
+    let height = height_i64 as usize;
 
     let mut img_bytes = tex_bf
         .get("image data")
@@ -733,8 +840,10 @@ pub fn extract_audio_fsb(session: &BundleSession, song: &SongEntry) -> Option<Ve
         .map(|b| b.to_vec())
 }
 
-fn u32_bgra_to_rgba(pixels: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() * 4);
+fn u32_bgra_to_rgba(pixels: &[u32]) -> Option<Vec<u8>> {
+    let byte_len = pixels.len().checked_mul(4)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(byte_len).ok()?;
     for &p in pixels {
         let b = (p & 0xFF) as u8;
         let g = ((p >> 8) & 0xFF) as u8;
@@ -742,98 +851,123 @@ fn u32_bgra_to_rgba(pixels: &[u32]) -> Vec<u8> {
         let a = ((p >> 24) & 0xFF) as u8;
         out.extend_from_slice(&[r, g, b, a]);
     }
-    out
+    Some(out)
 }
+
+fn alloc_u32_buf(count: usize) -> Option<Vec<u32>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(count).ok()?;
+    buf.resize(count, 0);
+    Some(buf)
+}
+
+const MAX_TEXTURE_PIXELS: usize = 64_000_000;
 
 fn decode_unity_texture(data: &[u8], w: usize, h: usize, fmt: i32) -> Option<Vec<u8>> {
     let count = w.checked_mul(h)?;
+    if count == 0 || count > MAX_TEXTURE_PIXELS {
+        return None;
+    }
     match fmt {
         // RGB24
         3 => {
-            if data.len() < count * 3 {
+            let src_len = count.checked_mul(3)?;
+            let dst_len = count.checked_mul(4)?;
+            if data.len() < src_len {
                 return None;
             }
-            let mut out = Vec::with_capacity(count * 4);
-            for chunk in data[..count * 3].chunks_exact(3) {
+            let mut out = Vec::new();
+            out.try_reserve_exact(dst_len).ok()?;
+            for chunk in data[..src_len].chunks_exact(3) {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             Some(out)
         }
         // RGBA32
         4 => {
-            if data.len() < count * 4 {
+            let len = count.checked_mul(4)?;
+            if data.len() < len {
                 return None;
             }
-            Some(data[..count * 4].to_vec())
+            let mut out = Vec::new();
+            out.try_reserve_exact(len).ok()?;
+            out.extend_from_slice(&data[..len]);
+            Some(out)
         }
         // ARGB32
         5 => {
-            if data.len() < count * 4 {
+            let len = count.checked_mul(4)?;
+            if data.len() < len {
                 return None;
             }
-            let mut out = Vec::with_capacity(count * 4);
-            for c in data[..count * 4].chunks_exact(4) {
+            let mut out = Vec::new();
+            out.try_reserve_exact(len).ok()?;
+            for c in data[..len].chunks_exact(4) {
                 out.extend_from_slice(&[c[1], c[2], c[3], c[0]]);
             }
             Some(out)
         }
         // BGRA32
         14 => {
-            if data.len() < count * 4 {
+            let len = count.checked_mul(4)?;
+            if data.len() < len {
                 return None;
             }
-            let mut out = Vec::with_capacity(count * 4);
-            for c in data[..count * 4].chunks_exact(4) {
+            let mut out = Vec::new();
+            out.try_reserve_exact(len).ok()?;
+            for c in data[..len].chunks_exact(4) {
                 out.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
             }
             Some(out)
         }
         // DXT1 (BC1)
         10 => {
-            let mut buf = vec![0u32; count];
+            let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_bc1(data, w, h, &mut buf).ok()?;
-            Some(u32_bgra_to_rgba(&buf))
+            u32_bgra_to_rgba(&buf)
         }
         // DXT5 (BC3)
         12 => {
-            let mut buf = vec![0u32; count];
+            let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_bc3(data, w, h, &mut buf).ok()?;
-            Some(u32_bgra_to_rgba(&buf))
+            u32_bgra_to_rgba(&buf)
         }
         // BC7
         25 => {
-            let mut buf = vec![0u32; count];
+            let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_bc7(data, w, h, &mut buf).ok()?;
-            Some(u32_bgra_to_rgba(&buf))
+            u32_bgra_to_rgba(&buf)
         }
         // ETC_RGB4
         34 => {
-            let mut buf = vec![0u32; count];
+            let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_etc1(data, w, h, &mut buf).ok()?;
-            Some(u32_bgra_to_rgba(&buf))
+            u32_bgra_to_rgba(&buf)
         }
         // ETC2_RGB
         45 => {
-            let mut buf = vec![0u32; count];
+            let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_etc2_rgb(data, w, h, &mut buf).ok()?;
-            Some(u32_bgra_to_rgba(&buf))
+            u32_bgra_to_rgba(&buf)
         }
         // ETC2_RGBA8
         47 => {
-            let mut buf = vec![0u32; count];
+            let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_etc2_rgba8(data, w, h, &mut buf).ok()?;
-            Some(u32_bgra_to_rgba(&buf))
+            u32_bgra_to_rgba(&buf)
         }
         _ => None,
     }
 }
 
 fn encode_flipped_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let row_bytes = (width as usize) * 4;
-    if rgba.len() < row_bytes * (height as usize) {
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let total_bytes = row_bytes.checked_mul(height as usize)?;
+    if rgba.len() < total_bytes {
         return None;
     }
-    let mut flipped = Vec::with_capacity(rgba.len());
+    let mut flipped = Vec::new();
+    flipped.try_reserve_exact(total_bytes).ok()?;
     for y in (0..height as usize).rev() {
         let start = y * row_bytes;
         flipped.extend_from_slice(&rgba[start..start + row_bytes]);
@@ -847,4 +981,73 @@ fn encode_flipped_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
         writer.write_image_data(&flipped).ok()?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn find_bundle_candidates_prefers_track_over_larger_storecatalog() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "deflate_bms_rs_bundle_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let aa_dir = root
+            .join("DEFLATE_Data")
+            .join("StreamingAssets")
+            .join("aa")
+            .join("StandaloneWindows64");
+        fs::create_dir_all(&aa_dir).unwrap();
+
+        let write_sized = |name: &str, size: usize| {
+            fs::write(aa_dir.join(name), vec![0u8; size]).unwrap();
+        };
+        write_sized(
+            "defaultlocalgroup_assets_storecatalog_02d68bd9.bundle",
+            4096,
+        );
+        write_sized("defaultlocalgroup_assets__track_fbb986a5.bundle", 1024);
+        write_sized("defaultlocalgroup_assets__videos_37bf2c08.bundle", 512);
+        write_sized("defaultlocalgroup_assets_all_deadbeef.bundle", 2048);
+        write_sized("custom_track_extra.bundle", 256);
+
+        let cands = find_bundle_candidates(root.to_str().unwrap());
+        let names: Vec<String> = cands
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            names,
+            vec![
+                "defaultlocalgroup_assets__track_fbb986a5.bundle",
+                "defaultlocalgroup_assets_all_deadbeef.bundle",
+                "custom_track_extra.bundle",
+                "defaultlocalgroup_assets_storecatalog_02d68bd9.bundle",
+                "defaultlocalgroup_assets__videos_37bf2c08.bundle",
+            ]
+        );
+    }
+
+    #[test]
+    fn derive_title_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(derive_title("ab", Some("a가나다.ogg")), "a가나다");
+        assert_eq!(derive_title("074", Some("074_テスト曲.ogg")), "テスト曲");
+        assert_eq!(derive_title("001", Some("가.ogg")), "가");
+    }
+
+    #[test]
+    fn decode_unity_texture_rejects_huge_dimensions_without_oom() {
+        assert!(decode_unity_texture(&[], 16384, 16384, 4).is_none());
+        assert!(decode_unity_texture(&[0u8; 4], 1, 2, 4).is_none());
+    }
 }

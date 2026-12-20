@@ -4,7 +4,7 @@ mod media_exporter;
 mod models;
 mod unity_bundle;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,16 +42,9 @@ async fn load_library(
 
     let (session, songs, duration_ms) = tauri::async_runtime::spawn_blocking(move || {
         let started = Instant::now();
-        let bundle_path = bundle_service::find_main_bundle(&game_root_clone).ok_or_else(|| {
-            format!(
-                "DEFLATE 메인 번들을 찾을 수 없습니다: {}",
-                game_root_clone
-            )
-        })?;
-        let session = Arc::new(BundleSession::open(&bundle_path)?);
-        let songs = bundle_service::scan_songs(&session);
+        let (session, songs) = bundle_service::open_library_bundle(&game_root_clone)?;
         let elapsed = started.elapsed().as_millis();
-        Ok::<_, String>((session, songs, elapsed))
+        Ok::<_, String>((Arc::new(session), songs, elapsed))
     })
     .await
     .map_err(|e| format!("인덱싱 스레드 오류: {e}"))??;
@@ -61,11 +54,11 @@ async fn load_library(
     let total_charts: usize = songs.iter().map(|s| s.charts.len()).sum();
 
     {
-        let mut s_guard = state.session.lock().unwrap();
+        let mut s_guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         *s_guard = Some(session);
     }
     {
-        let mut map = state.songs_by_id.lock().unwrap();
+        let mut map = state.songs_by_id.lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
         for s in &songs {
             map.insert(s.id.clone(), s.clone());
@@ -91,12 +84,12 @@ async fn load_song_detail(
         state
             .session
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or("먼저 게임 폴더를 스캔하세요.")?
     };
     let song = {
-        let map = state.songs_by_id.lock().unwrap();
+        let map = state.songs_by_id.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&song_id)
             .cloned()
             .ok_or_else(|| format!("곡을 찾을 수 없습니다: {song_id}"))?
@@ -164,18 +157,23 @@ async fn export_songs(
     output_dir: String,
     options: ExtractOptions,
 ) -> Result<ExtractBatchResult, String> {
+    if output_dir.trim().is_empty() {
+        return Err("출력 폴더를 선택하세요.".into());
+    }
     let session = {
         state
             .session
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or("먼저 게임 폴더를 스캔하세요.")?
     };
     let songs: Vec<SongEntry> = {
-        let map = state.songs_by_id.lock().unwrap();
+        let map = state.songs_by_id.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::new();
         song_ids
             .iter()
+            .filter(|id| seen.insert(id.as_str()))
             .filter_map(|id| map.get(id).cloned())
             .collect()
     };
@@ -237,16 +235,17 @@ mod tests {
 
     #[test]
     fn test_real_deflate_bundle_index_and_bms() {
-        let Some(bundle_path) = bundle_service::find_main_bundle(bundle_service::DEFAULT_GAME_PATH)
-        else {
+        if bundle_service::find_main_bundle(bundle_service::DEFAULT_GAME_PATH).is_none() {
             println!("Skipping real DEFLATE bundle test: game folder not found");
             return;
-        };
+        }
 
         let t0 = Instant::now();
-        let session = BundleSession::open(&bundle_path).expect("번들 열기 실패");
-        let songs = bundle_service::scan_songs(&session);
+        let (session, songs) =
+            bundle_service::open_library_bundle(bundle_service::DEFAULT_GAME_PATH)
+                .expect("번들 열기 실패");
         let elapsed_ms = t0.elapsed().as_millis();
+        let bundle_path = &session.bundle_path;
 
         let total_charts: usize = songs.iter().map(|s| s.charts.len()).sum();
         println!(

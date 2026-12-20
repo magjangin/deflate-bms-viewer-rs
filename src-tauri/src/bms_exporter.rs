@@ -4,6 +4,9 @@ use std::fmt::Write;
 use crate::models::ParsedChart;
 
 fn format_3dp(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
     let rounded = (v * 1000.0).round() / 1000.0;
     let s = format!("{rounded:.3}");
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
@@ -12,6 +15,14 @@ fn format_3dp(v: f64) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn sanitize_header_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 struct LaneMapping {
@@ -140,14 +151,20 @@ fn lead_in_measures(min_beat: f64) -> f64 {
 
 /// BMS 차트 시간(초): 마디 0 = 0초, `initial_bpm`에서 시작해 `changes`(마디, BPM) 순서로 적분한다.
 fn chart_seconds_at(beat: f64, initial_bpm: f64, changes: &[(f64, f64)]) -> f64 {
+    if !beat.is_finite() {
+        return 0.0;
+    }
     let mut sec = 0.0;
     let mut cur_beat = 0.0;
-    let mut cur_bpm = if initial_bpm > 0.0 {
+    let mut cur_bpm = if initial_bpm.is_finite() && initial_bpm > 0.0 {
         initial_bpm
     } else {
         120.0
     };
     for &(b, bpm) in changes {
+        if !b.is_finite() {
+            continue;
+        }
         if b >= beat {
             break;
         }
@@ -155,7 +172,7 @@ fn chart_seconds_at(beat: f64, initial_bpm: f64, changes: &[(f64, f64)]) -> f64 
             sec += (b - cur_beat) * 240.0 / cur_bpm;
             cur_beat = b;
         }
-        if bpm > 0.0 {
+        if bpm.is_finite() && bpm > 0.0 {
             cur_bpm = bpm;
         }
     }
@@ -179,6 +196,9 @@ impl BpmTable {
             defs: Vec::new(),
         };
         for bpm in bpms {
+            if !bpm.is_finite() || bpm <= 0.0 {
+                continue;
+            }
             let key = bpm_key(bpm);
             if table.ids.contains_key(&key) || table.defs.len() >= MAX_BPM_IDS {
                 continue;
@@ -191,6 +211,9 @@ impl BpmTable {
     }
 
     fn id_of(&self, bpm: f64) -> Option<&str> {
+        if !bpm.is_finite() || bpm <= 0.0 {
+            return None;
+        }
         self.ids.get(&bpm_key(bpm)).map(String::as_str)
     }
 }
@@ -224,7 +247,9 @@ impl EventGrid {
     fn locate(beat: f64) -> (i32, f64, i64) {
         let b = if beat.is_finite() { beat.max(0.0) } else { 0.0 };
         let abs_tick = (b * BASE_TICKS as f64).round() as i64;
-        let measure = abs_tick.div_euclid(BASE_TICKS) as i32;
+        let measure = abs_tick
+            .div_euclid(BASE_TICKS)
+            .clamp(0, i32::MAX as i64) as i32;
         let pos = (b - measure as f64).clamp(0.0, 1.0);
         (measure, pos, abs_tick)
     }
@@ -409,7 +434,13 @@ pub fn to_bms(chart: &ParsedChart, title_override: Option<&str>) -> String {
 /// [`to_bms`]와 같지만 출력 경고도 함께 돌려준다.
 pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOutput {
     let mut sb = String::with_capacity(4096);
-    let title = title_override.unwrap_or(&chart.song_id);
+    let title = sanitize_header_text(title_override.unwrap_or(&chart.song_id));
+    let chart_name = sanitize_header_text(&chart.chart_name);
+    let initial_bpm = if chart.initial_bpm.is_finite() && chart.initial_bpm > 0.0 {
+        chart.initial_bpm
+    } else {
+        120.0
+    };
 
     // 파서 시간 모델: 마디 0 = 첫 TempoSection의 startSample. 그 음원 시각 T0를 오프셋으로 쓰고,
     // 0보다 앞선 노트가 있으면 정수 마디 리드인을 붙인다. (beat 트랙에서 BPM을 추정한 경우 T0 = 0)
@@ -423,22 +454,27 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
     let first = chart.bpm_events.first();
     let anchor_bpm = first
         .map(|e| e.bpm)
-        .filter(|b| *b > 0.0)
-        .unwrap_or(chart.initial_bpm);
-    let anchor_bpm = if anchor_bpm > 0.0 { anchor_bpm } else { 120.0 };
+        .filter(|b| b.is_finite() && *b > 0.0)
+        .unwrap_or(initial_bpm);
     let t0 = first
+        .filter(|e| e.time_sec.is_finite() && e.measure_beat.is_finite())
         .map(|e| e.time_sec - e.measure_beat * 240.0 / anchor_bpm)
         .unwrap_or(0.0)
         - lead * 240.0 / anchor_bpm;
-    let offset_ms = -t0 * 1000.0;
+    let raw_offset_ms = -t0 * 1000.0;
+    let offset_ms = if raw_offset_ms.is_finite() {
+        raw_offset_ms
+    } else {
+        0.0
+    };
 
     let _ = writeln!(sb, "*---------------------- HEADER FIELD");
     let _ = writeln!(sb, "#PLAYER 1");
-    let _ = writeln!(sb, "#TITLE {title} [{}]", chart.chart_name);
+    let _ = writeln!(sb, "#TITLE {title} [{chart_name}]");
     let _ = writeln!(sb, "#SUBTITLE DEFLATE");
-    let _ = writeln!(sb, "#BPM {}", format_3dp(chart.initial_bpm));
+    let _ = writeln!(sb, "#BPM {}", format_3dp(initial_bpm));
     let _ = writeln!(sb, "#BMSEDITER_PROFILE deflate");
-    if let Some(v) = format_offset_ms(offset_ms) {
+    if let Some(v) = format_offset_ms(raw_offset_ms) {
         let _ = writeln!(sb, "#BMSEDITER_OFFSET {v}");
     }
 
@@ -485,6 +521,9 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
     let mut bpm_changes: Vec<(f64, f64)> = Vec::new();
 
     for ev in chart.bpm_events.iter().skip(1) {
+        if !ev.bpm.is_finite() || ev.bpm <= 0.0 || !ev.measure_beat.is_finite() {
+            continue;
+        }
         match bpm_table.id_of(ev.bpm) {
             Some(code) => {
                 grid.place(ev.measure_beat + lead, "08", code, SlotKind::Bpm);
@@ -504,11 +543,18 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
         };
 
     for note in &chart.notes {
+        if !note.measure_beat.is_finite() {
+            continue;
+        }
         let Some(m) = try_map_lane(&note.lane_name) else {
             continue;
         };
         let head = note.measure_beat + lead;
-        if note.is_hold() && !m.head_code.is_empty() {
+        if note.is_hold()
+            && !m.head_code.is_empty()
+            && note.end_measure_beat.is_finite()
+            && note.end_measure_beat >= note.measure_beat
+        {
             // 머리와 꼬리를 한 채널에 둔다: 1P가 두 틱 모두 비어 있고 다른 홀드와 겹치지 않으면 1P,
             // 아니면 2P가 그 조건을 만족할 때 2P, 둘 다 안 되면 1P (그리드가 1/768 마디 안에서 해소)
             let tail = note.end_measure_beat + lead;
@@ -543,7 +589,10 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
     let mut off_sync = 0usize;
     let mut max_dev_ms = 0.0_f64;
     for note in &chart.notes {
-        let chart_sec = chart_seconds_at(note.measure_beat + lead, chart.initial_bpm, &bpm_changes);
+        if !note.measure_beat.is_finite() || !note.time_sec.is_finite() {
+            continue;
+        }
+        let chart_sec = chart_seconds_at(note.measure_beat + lead, initial_bpm, &bpm_changes);
         let dev_ms = ((chart_sec - note.time_sec) * 1000.0 - offset_ms).abs();
         if dev_ms > SYNC_WARN_MS {
             off_sync += 1;
@@ -852,5 +901,64 @@ mod tests {
         let line = out.trim_end();
         assert!(line.starts_with("#00011:010101"), "{line}");
         assert_eq!(line.len() - "#00011:".len(), 128 * 2, "{line}");
+    }
+
+    #[test]
+    fn sanitizes_title_newlines_and_non_finite_values() {
+        let chart = ParsedChart {
+            song_id: "001".into(),
+            chart_name: "Hard\n#BPM 999".into(),
+            sample_rate: 44100,
+            initial_bpm: f64::NAN,
+            duration_sec: 1.0,
+            lane_names: vec!["hihat_1".into()],
+            notes: vec![
+                ParsedNote {
+                    time_sec: f64::NAN,
+                    end_time_sec: f64::INFINITY,
+                    measure_beat: f64::NAN,
+                    end_measure_beat: f64::INFINITY,
+                    start_sample: 0,
+                    end_sample: 0,
+                    lane_name: "hihat_1".into(),
+                },
+                ParsedNote {
+                    time_sec: 0.0,
+                    end_time_sec: 1.0,
+                    measure_beat: 0.0,
+                    end_measure_beat: f64::INFINITY,
+                    start_sample: 0,
+                    end_sample: 44100,
+                    lane_name: "hihat_1".into(),
+                },
+            ],
+            bpm_events: vec![
+                BpmEvent {
+                    time_sec: f64::INFINITY,
+                    measure_beat: f64::NAN,
+                    bpm: f64::INFINITY,
+                    start_sample: 0,
+                    samples_per_beat: f64::NAN,
+                },
+                BpmEvent {
+                    time_sec: 1.0,
+                    measure_beat: 0.5,
+                    bpm: f64::NAN,
+                    start_sample: 44100,
+                    samples_per_beat: 22050.0,
+                },
+            ],
+            raw_preview_text: String::new(),
+        };
+        let out = to_bms_report(&chart, Some("Line1\r\n#WAV01 evil.wav"));
+        assert!(out
+            .text
+            .contains("#TITLE Line1  #WAV01 evil.wav [Hard #BPM 999]\n"), "{}", out.text);
+        assert!(out.text.contains("#BPM 120\n"), "{}", out.text);
+        assert!(!out.text.contains("#BPM01"), "{}", out.text);
+        assert!(!out.text.contains("NaN"), "{}", out.text);
+        assert!(!out.text.contains("inf"), "{}", out.text);
+        assert!(out.text.contains("#00016:01\n"), "{}", out.text);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     }
 }

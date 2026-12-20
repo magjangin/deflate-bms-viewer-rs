@@ -171,7 +171,7 @@ fn write_audio_formats(
             if !matches!(f.as_str(), "ogg" | "mp3" | "wav" | "flac") {
                 continue;
             }
-            let out_path = PathBuf::from(format!("{}.{}", out_base.display(), f));
+            let out_path = out_base.with_extension(&f);
             convert_fsb_with_ffmpeg(ffmpeg, &temp_fsb, &out_path, &f)?;
             written.push(out_path.to_string_lossy().to_string());
         }
@@ -213,10 +213,9 @@ fn export_single_song(
     if options.include_cover {
         if let Some(png_bytes) = bundle_service::extract_cover_png(session, song) {
             let p = dir.join("cover.png");
-            if fs::write(&p, &png_bytes).is_ok() {
-                exported_files.push(p.to_string_lossy().to_string());
-            } else {
-                warnings.push("cover.png 저장에 실패했습니다.".into());
+            match fs::write(&p, &png_bytes) {
+                Ok(()) => exported_files.push(p.to_string_lossy().to_string()),
+                Err(e) => warnings.push(format!("cover.png 저장에 실패했습니다: {e}")),
             }
         } else {
             warnings.push("커버 이미지를 찾지 못했습니다.".into());
@@ -272,16 +271,40 @@ fn export_single_song(
                             dup += 1;
                         }
                         let p = dir.join(&candidate);
-                        if fs::write(&p, bms.as_bytes()).is_ok() {
-                            exported_files.push(p.to_string_lossy().to_string());
-                            bms_count += 1;
-                        } else {
-                            warnings.push(format!("{candidate} 저장 실패"));
+                        match fs::write(&p, bms.as_bytes()) {
+                            Ok(()) => {
+                                exported_files.push(p.to_string_lossy().to_string());
+                                bms_count += 1;
+                            }
+                            Err(e) => warnings.push(format!("{candidate} 저장 실패: {e}")),
                         }
                     }
                 }
                 Err(e) => warnings.push(format!("{} 파싱 실패: {e}", slot.name)),
             }
+        }
+    }
+
+    let info_only = !options.include_bms && !options.include_cover && options.formats.is_empty();
+
+    // 4. info.json (다른 산출물이 있거나 info.json 단독 추출일 때만 생성)
+    if options.include_info && (!exported_files.is_empty() || info_only) {
+        let info_obj = serde_json::json!({
+            "id": song.id,
+            "title": song.title,
+            "coverContainerPath": song.cover_container_path,
+            "audioContainerPath": song.audio_container_path,
+            "charts": chart_summaries,
+        });
+        match serde_json::to_string_pretty(&info_obj) {
+            Ok(json) => {
+                let p = dir.join("info.json");
+                match fs::write(&p, json.as_bytes()) {
+                    Ok(()) => exported_files.push(p.to_string_lossy().to_string()),
+                    Err(e) => warnings.push(format!("info.json 저장 실패: {e}")),
+                }
+            }
+            Err(e) => warnings.push(format!("info.json 직렬화 실패: {e}")),
         }
     }
 
@@ -302,23 +325,6 @@ fn export_single_song(
                 warnings.join("; ")
             }),
         };
-    }
-
-    // 4. info.json
-    if options.include_info {
-        let info_obj = serde_json::json!({
-            "id": song.id,
-            "title": song.title,
-            "coverContainerPath": song.cover_container_path,
-            "audioContainerPath": song.audio_container_path,
-            "charts": chart_summaries,
-        });
-        if let Ok(json) = serde_json::to_string_pretty(&info_obj) {
-            let p = dir.join("info.json");
-            if fs::write(&p, json.as_bytes()).is_ok() {
-                exported_files.push(p.to_string_lossy().to_string());
-            }
-        }
     }
 
     SongExportResult {
