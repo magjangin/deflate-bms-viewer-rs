@@ -44,9 +44,12 @@ impl BundleSession {
         let entry = bundle
             .main_assets_entry()
             .ok_or("번들에서 SerializedFile 엔트리를 찾지 못했습니다.")?;
-        let sf_start = entry.offset as usize;
+        let sf_start = usize::try_from(entry.offset)
+            .map_err(|_| "SerializedFile 오프셋 오버플로")?;
+        let sf_size = usize::try_from(entry.size)
+            .map_err(|_| "SerializedFile 크기 오버플로")?;
         let sf_end = sf_start
-            .checked_add(entry.size as usize)
+            .checked_add(sf_size)
             .ok_or("SerializedFile 오프셋 오버플로")?;
         if sf_end > bundle.data.len() {
             return Err("SerializedFile 데이터가 잘렸습니다.".into());
@@ -340,8 +343,8 @@ pub fn scan_songs(session: &BundleSession) -> Vec<SongEntry> {
             };
 
             // 3. 난이도별 Koreography 차트
-            let mut diff_groups: HashMap<String, (Option<i64>, Option<String>, HashMap<String, i64>)> =
-                HashMap::new();
+            type DiffGroup = (Option<i64>, Option<String>, HashMap<String, i64>);
+            let mut diff_groups: HashMap<String, DiffGroup> = HashMap::new();
             for (rel, path_id) in &items {
                 if !rel.to_ascii_lowercase().ends_with(".asset") {
                     continue;
@@ -412,7 +415,7 @@ pub fn scan_songs(session: &BundleSession) -> Vec<SongEntry> {
         })
         .collect();
 
-    songs.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    songs.sort_by_key(|a| a.id.to_ascii_lowercase());
     songs
 }
 
@@ -779,7 +782,7 @@ pub fn extract_cover_png(session: &BundleSession, song: &SongEntry) -> Option<Ve
 
     let width_i64 = tex_bf.get("m_Width").and_then(AssetValue::as_i64)?;
     let height_i64 = tex_bf.get("m_Height").and_then(AssetValue::as_i64)?;
-    let fmt = tex_bf.get("m_TextureFormat").and_then(AssetValue::as_i64)? as i32;
+    let fmt = i32::try_from(tex_bf.get("m_TextureFormat").and_then(AssetValue::as_i64)?).ok()?;
     if width_i64 <= 0 || height_i64 <= 0 || width_i64 > 16384 || height_i64 > 16384 {
         return None;
     }
@@ -863,6 +866,12 @@ fn alloc_u32_buf(count: usize) -> Option<Vec<u32>> {
 
 const MAX_TEXTURE_PIXELS: usize = 64_000_000;
 
+fn block_encoded_len(w: usize, h: usize, bytes_per_block: usize) -> Option<usize> {
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
+    bw.checked_mul(bh)?.checked_mul(bytes_per_block)
+}
+
 fn decode_unity_texture(data: &[u8], w: usize, h: usize, fmt: i32) -> Option<Vec<u8>> {
     let count = w.checked_mul(h)?;
     if count == 0 || count > MAX_TEXTURE_PIXELS {
@@ -878,7 +887,7 @@ fn decode_unity_texture(data: &[u8], w: usize, h: usize, fmt: i32) -> Option<Vec
             }
             let mut out = Vec::new();
             out.try_reserve_exact(dst_len).ok()?;
-            for chunk in data[..src_len].chunks_exact(3) {
+            for chunk in data[..src_len].as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             Some(out)
@@ -902,7 +911,7 @@ fn decode_unity_texture(data: &[u8], w: usize, h: usize, fmt: i32) -> Option<Vec
             }
             let mut out = Vec::new();
             out.try_reserve_exact(len).ok()?;
-            for c in data[..len].chunks_exact(4) {
+            for c in data[..len].as_chunks::<4>().0 {
                 out.extend_from_slice(&[c[1], c[2], c[3], c[0]]);
             }
             Some(out)
@@ -915,43 +924,61 @@ fn decode_unity_texture(data: &[u8], w: usize, h: usize, fmt: i32) -> Option<Vec
             }
             let mut out = Vec::new();
             out.try_reserve_exact(len).ok()?;
-            for c in data[..len].chunks_exact(4) {
+            for c in data[..len].as_chunks::<4>().0 {
                 out.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
             }
             Some(out)
         }
         // DXT1 (BC1)
         10 => {
+            if data.len() < block_encoded_len(w, h, 8)? {
+                return None;
+            }
             let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_bc1(data, w, h, &mut buf).ok()?;
             u32_bgra_to_rgba(&buf)
         }
         // DXT5 (BC3)
         12 => {
+            if data.len() < block_encoded_len(w, h, 16)? {
+                return None;
+            }
             let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_bc3(data, w, h, &mut buf).ok()?;
             u32_bgra_to_rgba(&buf)
         }
         // BC7
         25 => {
+            if data.len() < block_encoded_len(w, h, 16)? {
+                return None;
+            }
             let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_bc7(data, w, h, &mut buf).ok()?;
             u32_bgra_to_rgba(&buf)
         }
         // ETC_RGB4
         34 => {
+            if data.len() < block_encoded_len(w, h, 8)? {
+                return None;
+            }
             let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_etc1(data, w, h, &mut buf).ok()?;
             u32_bgra_to_rgba(&buf)
         }
         // ETC2_RGB
         45 => {
+            if data.len() < block_encoded_len(w, h, 8)? {
+                return None;
+            }
             let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_etc2_rgb(data, w, h, &mut buf).ok()?;
             u32_bgra_to_rgba(&buf)
         }
         // ETC2_RGBA8
         47 => {
+            if data.len() < block_encoded_len(w, h, 16)? {
+                return None;
+            }
             let mut buf = alloc_u32_buf(count)?;
             texture2ddecoder::decode_etc2_rgba8(data, w, h, &mut buf).ok()?;
             u32_bgra_to_rgba(&buf)
@@ -1049,5 +1076,8 @@ mod tests {
     fn decode_unity_texture_rejects_huge_dimensions_without_oom() {
         assert!(decode_unity_texture(&[], 16384, 16384, 4).is_none());
         assert!(decode_unity_texture(&[0u8; 4], 1, 2, 4).is_none());
+        for fmt in [10, 12, 25, 34, 45, 47] {
+            assert!(decode_unity_texture(&[0u8; 4], 4, 4, fmt).is_none(), "fmt={fmt}");
+        }
     }
 }

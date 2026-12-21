@@ -154,7 +154,7 @@ impl<'a> BinReader<'a> {
         if self
             .pos
             .checked_add(n)
-            .map_or(true, |end| end > self.data.len())
+            .is_none_or(|end| end > self.data.len())
         {
             return Err(format!(
                 "바이너리 EOF: pos={} need={} len={}",
@@ -345,6 +345,7 @@ pub struct UnityBundle {
 
 const MAX_HEADER_CSTRING_LEN: usize = 4096;
 const MAX_COMP_INFO_SIZE: usize = 64 * 1024 * 1024;
+const MAX_UNCOMP_INFO_SIZE: usize = 256 * 1024 * 1024;
 
 fn read_cstring_from_file(f: &mut File) -> Result<String, String> {
     let mut bytes = Vec::new();
@@ -432,6 +433,11 @@ impl UnityBundle {
         if comp_info_size > MAX_COMP_INFO_SIZE {
             return Err(format!(
                 "번들 블록 정보 크기가 비정상적으로 큽니다: {comp_info_size}"
+            ));
+        }
+        if uncomp_info_size > MAX_UNCOMP_INFO_SIZE {
+            return Err(format!(
+                "번들 압축 해제 블록 정보 크기가 비정상적으로 큽니다: {uncomp_info_size}"
             ));
         }
 
@@ -541,8 +547,9 @@ impl UnityBundle {
 
     #[allow(dead_code)]
     pub fn entry_bytes(&self, entry: &BundleEntry) -> Option<&[u8]> {
-        let start = entry.offset as usize;
-        let end = start.checked_add(entry.size as usize)?;
+        let start = usize::try_from(entry.offset).ok()?;
+        let size = usize::try_from(entry.size).ok()?;
+        let end = start.checked_add(size)?;
         if end <= self.data.len() {
             Some(&self.data[start..end])
         } else {
@@ -569,7 +576,9 @@ impl UnityBundle {
 
         // 이미 메모리에 올라온 구간이면 즉시 복사
         if end <= self.data.len() as u64 {
-            return Ok(self.data[offset as usize..end as usize].to_vec());
+            let s = usize::try_from(offset).map_err(|_| "스트리밍 오프셋 오버플로")?;
+            let e = usize::try_from(end).map_err(|_| "스트리밍 오프셋 오버플로")?;
+            return Ok(self.data[s..e].to_vec());
         }
 
         // 이진 탐색으로 시작 블록 찾기
@@ -1121,5 +1130,27 @@ mod lzma_block_tests {
             find_resource_entry(&entries, "").map(|e| e.name.as_str()),
             Some("CAB-1.resource")
         );
+    }
+
+    #[test]
+    fn open_assets_only_rejects_oversized_uncomp_info_size() {
+        let path = std::env::temp_dir().join(format!(
+            "deflate_bms_rs_oversized_info_{}.bundle",
+            std::process::id()
+        ));
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"UnityFS\0");
+        raw.extend_from_slice(&7u32.to_be_bytes());
+        raw.extend_from_slice(b"5.x.x\0");
+        raw.extend_from_slice(b"2022.3.62f2\0");
+        raw.extend_from_slice(&64i64.to_be_bytes());
+        raw.extend_from_slice(&5u32.to_be_bytes()); // comp_info_size
+        raw.extend_from_slice(&u32::MAX.to_be_bytes()); // uncomp_info_size
+        raw.extend_from_slice(&1u32.to_be_bytes()); // flags: LZMA
+        raw.resize(raw.len() + 32, 0);
+        std::fs::write(&path, &raw).unwrap();
+        let res = UnityBundle::open_assets_only(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err());
     }
 }

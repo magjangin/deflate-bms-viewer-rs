@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,6 +23,7 @@ use models::{
 struct AppState {
     session: Mutex<Option<Arc<BundleSession>>>,
     songs_by_id: Mutex<HashMap<String, SongEntry>>,
+    scan_gen: AtomicU64,
 }
 
 #[tauri::command]
@@ -38,6 +40,7 @@ async fn load_library(
     let game_root = path
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| bundle_service::DEFAULT_GAME_PATH.to_string());
+    let gen = state.scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
     let game_root_clone = game_root.clone();
 
     let (session, songs, duration_ms) = tauri::async_runtime::spawn_blocking(move || {
@@ -53,15 +56,16 @@ async fn load_library(
     let total_songs = songs.len();
     let total_charts: usize = songs.iter().map(|s| s.charts.len()).sum();
 
-    {
+    // 더 최신 스캔이 시작됐으면 오래된 스캔 결과로 백엔드 상태를 덮어쓰지 않는다.
+    if state.scan_gen.load(Ordering::Acquire) == gen {
         let mut s_guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        *s_guard = Some(session);
-    }
-    {
-        let mut map = state.songs_by_id.lock().unwrap_or_else(|e| e.into_inner());
-        map.clear();
-        for s in &songs {
-            map.insert(s.id.clone(), s.clone());
+        if state.scan_gen.load(Ordering::Acquire) == gen {
+            *s_guard = Some(session);
+            let mut map = state.songs_by_id.lock().unwrap_or_else(|e| e.into_inner());
+            map.clear();
+            for s in &songs {
+                map.insert(s.id.clone(), s.clone());
+            }
         }
     }
 
@@ -215,6 +219,7 @@ pub fn run() {
         .manage(AppState {
             session: Mutex::new(None),
             songs_by_id: Mutex::new(HashMap::new()),
+            scan_gen: AtomicU64::new(0),
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![

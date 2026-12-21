@@ -9,20 +9,20 @@
   - `find_bundle_candidates()` / `open_library_bundle()`는 `defaultlocalgroup_assets__track_*.bundle` → `defaultlocalgroup_assets_all_*.bundle` → `*track*.bundle` → `*.bundle` 순서(각 우선순위 내 크기 내림차순)로 후보를 열어 **곡이 발견된 첫 번들**을 선택한다. 최대 크기 번들(`storecatalog`)을 먼저 고르면 0곡이 반환되므로 반드시 이 우선순위를 유지한다.
 - **스트리밍 최적화 (`src-tauri/src/unity_bundle.rs`):**
   - `UnityBundle::open_assets_only()`는 번들 파일 전체를 메모리에 올리지 않고, `File` + `Seek`로 UnityFS 헤더·블록 테이블과 `SerializedFile` 영역만 압축 해제한다.
-  - 헤더 C-string 길이 상한, `comp_info_size` 상한 및 `try_reserve_exact`, `checked_add`/`usize::try_from`, 비압축 블록 크기 일치 검증, `read_node`의 `string`/`TypelessData`/`Array` 길이 검증으로 손상된 입력의 OOM/중단을 방지한다.
-  - `SerializedFileIndex`는 `path_id -> index` 해시맵으로 O(1) 오브젝트 조회를 제공하고, `Arc<BundleSession>`으로 세션에 캐시된다.
+  - 헤더 C-string 길이 상한, `comp_info_size`/`uncomp_info_size` 상한 및 `try_reserve_exact`, `checked_add`/`usize::try_from`, 비압축 블록 크기 일치 검증, `read_node`의 `string`/`TypelessData`/`Array` 길이 검증으로 손상된 입력의 OOM/중단을 방지한다.
+  - `SerializedFileIndex`는 `path_id -> index` 해시맵으로 O(1) 오브젝트 조회를 제공하고, `Arc<BundleSession>`으로 세션에 캐시된다. 압축 텍스처(BC1/BC3/BC7/ETC1/ETC2)는 디코딩 전 최소 블록 크기를 검증하며 `m_TextureFormat`은 `i32::try_from`으로 변환한다.
   - 커버(`Texture2D` / `Sprite -> m_RD.texture`, `.resS`) 및 음원(`AudioClip`, `.resource`)은 `read_uncompressed_range()`로 해당 오프셋에 겹치는 LZ4 블록만 온디맨드로 디코드하며, 리소스 폴백 시 빈 파일명 매칭과 `.resS`↔`.resource` 교차 폴백을 막는다.
 
 ## 차트 파싱 · BMS 역변환 · 미디어 추출
 - **인덱싱 (`src-tauri/src/bundle_service.rs`):** `AssetBundle.m_Container`의 `Assets/_track/<ID>/...` 항목을 `rayon` 병렬로 그룹화하여 119곡 / 355개 차트를 인덱싱한다(Build `27472588` `__track_` 번들 실측 완료). `derive_title()`과 `scan_songs()`는 UTF-8 문자 경계 안전한 슬라이싱을 사용한다.
 - **차트 파싱:** SonicBloom Koreography(`Koreography` + `KoreographyTrackBase` `mEventList`)에서 9개 레인(`hihat_1~4`, `kick_left/right`, `snare_left/right`, `drop`)을 읽는다. 각 트랙 `MonoBehaviour`는 한 번만 역직렬화해 재사용하며, `sample_rate`/`samplesPerBeat`/`bpm` 유한성·범위 가드를 적용한다. `mTempoSections`가 기본값(120 BPM 단일 섹션)이면 `beat` 트랙 박자선 간격 중앙값으로 실제 BPM을 복원하며, `EndSample > StartSample && (EndTimeSec - TimeSec) > 0.15` 초과 이벤트만 홀드 노트로 분류한다. Koreography 에셋 읽기 실패 시 분할 트랙도 없으면 오류로 보고한다.
-- **BMS 규격 (`src-tauri/src/bms_exporter.rs`):** `#BMSEDITER_PROFILE deflate` (`16, 11, 12, 13, 14` 채널, 동일 틱 중첩 시 `26/21/22/23/24` 오버플로, `#WAV01~09` 단노트, `#WAV0A~0P` 홀드 쌍, `#BPM01..` 확장 변속, 192틱 마디 GCD 압축). 첫 TempoSection 기준 `#BMSEDITER_OFFSET`을 쓰고, 홀드는 머리·꼬리를 같은 채널에 두며, 겹친 칸은 덮어쓰지 않고 384/768 세분화로 보존한다(README의 "BMS 출력 규칙" 참고). `#TITLE` 제어 문자(개행 포함) 제거 및 비유한(`NaN`/`Infinity`) BPM·beat 방어를 적용한다.
-- **음원·커버 일괄 추출 (`src-tauri/src/media_exporter.rs`):** `rayon` 병렬로 곡별 `<ID>_<Title>` 폴더에 전 난이도 `.bms`, `music.{ogg|mp3|wav|flac}`(FFmpeg FSB5 변환), `cover.png`(상하 반전 RGBA → PNG), `info.json`(단독 추출 지원)을 저장한다. `export_songs`는 중복 곡 ID를 제거해 실행한다.
+- **BMS 규격 (`src-tauri/src/bms_exporter.rs`):** `#BMSEDITER_PROFILE deflate` (`16, 11, 12, 13, 14` 채널, 동일 틱 중첩 시 `26/21/22/23/24` 오버플로, `#WAV01~09` 단노트, `#WAV0A~0P` 홀드 쌍, `#BPM01..` 확장 변속, 192틱 마디 GCD 압축). 첫 TempoSection 기준 `#BMSEDITER_OFFSET`을 쓰고, 홀드는 머리·꼬리를 같은 채널에 두며, 겹친 칸은 덮어쓰지 않고 384/768 세분화로 보존한다(README의 "BMS 출력 규칙" 참고). `#TITLE` 제어 문자(개행 포함) 제거 및 비유한(`NaN`/`Infinity`) BPM·beat 방어를 적용한다. `EventGrid`는 `&'static str` 채널과 차용(`&str`) 코드를 사용해 불필요한 문자열 할당을 제거한다.
+- **음원·커버 일괄 추출 (`src-tauri/src/media_exporter.rs`):** `rayon` 병렬로 곡별 `<ID>_<Title>` 폴더에 전 난이도 `.bms`, `music.{ogg|mp3|wav|flac}`(FFmpeg FSB5 변환, 중복 포맷 제거), `cover.png`(상하 반전 RGBA → PNG), `info.json`(단독 추출 지원)을 저장한다. `export_songs`는 중복 곡 ID를 제거해 실행한다.
 
 ## 프론트엔드 & Tauri 설정
 - **Vite dev port:** `1423` (`vite.config.ts`)
 - **Tauri Identifier / Product:** `com.hwayoungwang.deflate-bms-viewer-rs` / `DEFLATE BMS Viewer RS`
-- **UI (`src/App.tsx`, `src/styles.css`):** 다크 모드 2-Pane 레이아웃 — 게임 폴더 선택·스캔, 검색·난이도 필터, 체크박스 일괄 추출, 난이도별 BMS 뷰어·복사·저장, Koreography 원본 미리보기, 추출 설정 & 결과 테이블. 요청 시퀀스 ID(`useRef`)로 스캔/곡 선택 비동기 경쟁 상태와 이전 곡 상세 잔류를 방지한다.
+- **UI (`src/App.tsx`, `src/styles.css`):** 다크 모드 2-Pane 레이아웃 — 게임 폴더 선택·스캔, 검색·난이도 필터, 체크박스 일괄 추출, 난이도별 BMS 뷰어·복사·저장(기본 파일명 금지 문자 치환), Koreography 원본 미리보기, 추출 설정 & 결과 테이블. 프론트엔드 요청 시퀀스 ID(`useRef`)와 백엔드 `scan_gen`(`AtomicU64`) 세대 가드로 스캔/곡 선택 비동기 경쟁 상태와 이전 곡 상세 잔류를 방지한다.
 
 ## 빌드 · 테스트 명령
 ```powershell

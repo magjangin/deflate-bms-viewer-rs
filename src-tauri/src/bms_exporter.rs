@@ -227,22 +227,22 @@ enum SlotKind {
 }
 
 #[derive(Clone, Debug)]
-struct GridEvent {
+struct GridEvent<'a> {
     /// 마디 안 위치 (0.0 이상 1.0 미만, 반올림 전 실제 값)
     pos: f64,
-    code: String,
+    code: &'a str,
     kind: SlotKind,
 }
 
 /// 채널별 마디 라인 모음. 같은 칸이 겹쳐도 덮어쓰지 않고, 출력 시 해상도를 올리거나
 /// 1/768 마디 안의 빈 칸으로 밀어 모든 이벤트를 보존한다.
 #[derive(Default)]
-struct EventGrid {
-    lines: BTreeMap<(i32, String), Vec<GridEvent>>,
+struct EventGrid<'a> {
+    lines: BTreeMap<(i32, &'static str), Vec<GridEvent<'a>>>,
     max_measure: i32,
 }
 
-impl EventGrid {
+impl<'a> EventGrid<'a> {
     /// (마디, 마디 안 위치, 1/192 마디 절대 틱)
     fn locate(beat: f64) -> (i32, f64, i64) {
         let b = if beat.is_finite() { beat.max(0.0) } else { 0.0 };
@@ -254,19 +254,15 @@ impl EventGrid {
         (measure, pos, abs_tick)
     }
 
-    fn place(&mut self, beat: f64, channel: &str, code: &str, kind: SlotKind) {
+    fn place(&mut self, beat: f64, channel: &'static str, code: &'a str, kind: SlotKind) {
         let (measure, pos, _) = Self::locate(beat);
         if measure > self.max_measure {
             self.max_measure = measure;
         }
         self.lines
-            .entry((measure, channel.to_string()))
+            .entry((measure, channel))
             .or_default()
-            .push(GridEvent {
-                pos,
-                code: code.to_string(),
-                kind,
-            });
+            .push(GridEvent { pos, code, kind });
     }
 
     /// 모든 라인을 `#mmmcc:` 형식으로 출력하고, 빈 칸을 찾지 못해 합쳐진(버려진) 이벤트 수를 돌려준다.
@@ -295,11 +291,11 @@ fn tick_at(pos: f64, res: usize) -> usize {
 }
 
 /// 한 라인의 이벤트를 칸에 배치한다. 반환: (해상도, (틱, 코드) 목록, 합쳐진 이벤트 수)
-fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
+fn resolve_line<'a>(events: &'a [GridEvent<'a>]) -> (usize, Vec<(usize, &'a str)>, usize) {
     let finest = GRID_RESOLUTIONS[GRID_RESOLUTIONS.len() - 1];
 
     // 같은 위치의 BPM 변경은 마지막 값만 의미가 있으므로 덮어쓴다 (경고 대상 아님).
-    let mut evs: Vec<&GridEvent> = Vec::with_capacity(events.len());
+    let mut evs: Vec<&GridEvent<'a>> = Vec::with_capacity(events.len());
     for e in events {
         if e.kind == SlotKind::Bpm {
             let t = tick_at(e.pos, finest);
@@ -335,7 +331,7 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
             {
                 let slots = ticks
                     .into_iter()
-                    .zip(evs.iter().map(|e| e.code.as_str()))
+                    .zip(evs.iter().map(|e| e.code))
                     .collect();
                 return (res, slots, 0);
             }
@@ -356,7 +352,7 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
             .then(tick_at(a.pos, finest).cmp(&tick_at(b.pos, finest)))
     });
     let mut taken = vec![false; finest];
-    let mut slots: Vec<(usize, &str)> = Vec::with_capacity(order.len());
+    let mut slots: Vec<(usize, &'a str)> = Vec::with_capacity(order.len());
     let mut lost = 0;
     for e in order {
         let d = tick_at(e.pos, finest) as i64;
@@ -373,7 +369,7 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
         match free {
             Some(t) => {
                 taken[t as usize] = true;
-                slots.push((t as usize, e.code.as_str()));
+                slots.push((t as usize, e.code));
             }
             None => lost += 1,
         }
@@ -405,15 +401,15 @@ fn collect_warnings(merged: usize, dropped_bpm: usize, sync: Option<(usize, f64)
     w
 }
 
-impl EventGrid {
+impl EventGrid<'_> {
     /// 해당 채널·위치(1/768 마디)가 비어 있는지
-    fn is_free(&self, beat: f64, channel: &str) -> bool {
+    fn is_free(&self, beat: f64, channel: &'static str) -> bool {
         let finest = GRID_RESOLUTIONS[GRID_RESOLUTIONS.len() - 1];
         let (measure, pos, _) = Self::locate(beat);
         let t = tick_at(pos, finest);
         self.lines
-            .get(&(measure, channel.to_string()))
-            .map_or(true, |evs| evs.iter().all(|e| tick_at(e.pos, finest) != t))
+            .get(&(measure, channel))
+            .is_none_or(|evs| evs.iter().all(|e| tick_at(e.pos, finest) != t))
     }
 }
 
@@ -611,8 +607,10 @@ mod tests {
     use super::*;
     use crate::models::{BpmEvent, ParsedNote};
 
+    type ReadBackEvent = (String, f64, f64, String);
+
     /// 테스트용 최소 BMS 리더: (#BPM, #BMSEDITER_OFFSET ms, [(채널, 차트 초, 마디 위치, 코드)])
-    fn read_back(text: &str) -> (f64, f64, Vec<(String, f64, f64, String)>) {
+    fn read_back(text: &str) -> (f64, f64, Vec<ReadBackEvent>) {
         let mut initial = 120.0;
         let mut offset = 0.0;
         let mut defs: HashMap<String, f64> = HashMap::new();

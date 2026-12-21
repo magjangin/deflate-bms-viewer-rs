@@ -79,7 +79,7 @@ pub fn sanitize_file_name(name: &str) -> String {
     }
     s = s
         .trim()
-        .trim_end_matches(|c: char| c == '.' || c == ' ')
+        .trim_end_matches(['.', ' '])
         .to_string();
     if s.is_empty() {
         s = "untitled".to_string();
@@ -165,10 +165,14 @@ fn write_audio_formats(
     fs::write(&temp_fsb, fsb_bytes).map_err(|e| format!("임시 FSB 저장 실패: {e}"))?;
 
     let mut written = Vec::new();
+    let mut seen_formats = HashSet::new();
     let res: Result<(), String> = (|| {
         for fmt in formats {
             let f = fmt.trim().to_ascii_lowercase();
             if !matches!(f.as_str(), "ogg" | "mp3" | "wav" | "flac") {
+                continue;
+            }
+            if !seen_formats.insert(f.clone()) {
                 continue;
             }
             let out_path = out_base.with_extension(&f);
