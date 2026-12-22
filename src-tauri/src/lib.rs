@@ -1,3 +1,4 @@
+mod beat_line_tempo;
 mod bms_exporter;
 mod bundle_service;
 mod media_exporter;

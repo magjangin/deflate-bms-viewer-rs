@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use rayon::prelude::*;
 
+use crate::beat_line_tempo;
 use crate::models::{BpmEvent, ChartSlot, ParsedChart, ParsedNote, SongEntry};
 use crate::unity_bundle::{
     AssetValue, SerializedFileIndex, UnityBundle, CLASS_ASSET_BUNDLE, CLASS_SPRITE, CLASS_TEXTURE2D,
@@ -551,8 +552,12 @@ pub fn load_chart(
         loaded_tracks.push((hint_lane, pid, obj));
     }
 
-    // 1-b. mTempoSections가 기본값(120 BPM 단일 섹션)인 경우 beat 트랙에서 실제 BPM 복원
-    if bpm_events.len() == 1 && (bpm_events[0].bpm - 120.0).abs() < 0.01 {
+    // 1-b. mTempoSections가 기본값(한 박 22050샘플, 44.1kHz에서 120 BPM)인 경우 beat 트랙에서 실제 BPM 복원
+    let mut main_bpm = bpm_events[0].bpm;
+    if bpm_events.len() == 1
+        && ((main_bpm - 120.0).abs() < 0.01
+            || (bpm_events[0].samples_per_beat - 22050.0).abs() < 0.01)
+    {
         let split_beat_pid = slot
             .split_track_path_ids
             .get("beat")
@@ -584,54 +589,19 @@ pub fn load_chart(
                 .and_then(|v| v.get("Array"))
                 .and_then(AssetValue::as_array)
             {
-                if beat_arr.len() >= 4 {
-                    let mut starts: Vec<i32> = beat_arr
-                        .iter()
-                        .filter_map(|e| e.get("mStartSample").and_then(AssetValue::as_i64))
-                        .map(clamp_i32)
-                        .collect();
-                    starts.sort_unstable();
-
-                    let mut deltas: Vec<i64> = Vec::new();
-                    let min_delta = (sample_rate as i64) / 20;
-                    for i in 1..starts.len() {
-                        let d = starts[i] as i64 - starts[i - 1] as i64;
-                        if d > min_delta {
-                            deltas.push(d);
-                        }
-                    }
-                    if !deltas.is_empty() {
-                        deltas.sort_unstable();
-                        let median_delta = deltas[deltas.len() / 2] as f64;
-                        let mut inferred_bpm = 60.0 * (sample_rate as f64) / median_delta;
-                        if inferred_bpm.is_finite() && inferred_bpm > 0.0 {
-                            while inferred_bpm < 65.0 {
-                                inferred_bpm *= 2.0;
-                            }
-                            while inferred_bpm > 260.0 {
-                                inferred_bpm /= 2.0;
-                            }
-                            let rounded_bpm = (inferred_bpm * 100.0).round() / 100.0;
-                            let spb = 60.0 * (sample_rate as f64) / rounded_bpm;
-                            if rounded_bpm.is_finite()
-                                && rounded_bpm > 0.0
-                                && spb.is_finite()
-                                && spb > 0.0
-                            {
-                                bpm_events[0] = BpmEvent {
-                                    time_sec: 0.0,
-                                    measure_beat: 0.0,
-                                    bpm: rounded_bpm,
-                                    start_sample: 0,
-                                    samples_per_beat: spb,
-                                };
-                                let _ = writeln!(
-                                    raw_sb,
-                                    "Inferred BPM from beat track: {rounded_bpm:.2} (medianDelta={median_delta:.1} samples)"
-                                );
-                            }
-                        }
-                    }
+                let lines: Vec<i32> = beat_arr
+                    .iter()
+                    .filter_map(|e| e.get("mStartSample").and_then(AssetValue::as_i64))
+                    .map(clamp_i32)
+                    .collect();
+                if let Some((bpm, events)) = beat_line_tempo::infer(&lines, sample_rate) {
+                    main_bpm = bpm;
+                    bpm_events = events;
+                    let _ = writeln!(
+                        raw_sb,
+                        "Inferred BPM from beat track: {main_bpm:.3} ({} sections)",
+                        bpm_events.len()
+                    );
                 }
             }
         }
@@ -748,7 +718,7 @@ pub fn load_chart(
         song_id: song.id.clone(),
         chart_name: slot.name.clone(),
         sample_rate,
-        initial_bpm: bpm_events[0].bpm,
+        initial_bpm: main_bpm,
         duration_sec,
         lane_names: used_lanes.into_iter().collect(),
         notes,

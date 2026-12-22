@@ -504,7 +504,10 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
     let _ = writeln!(sb, "#WAV0P snare_right 홀드 시작.wav");
 
     // 확장 BPM 테이블 (#BPM01..#BPMFF, 1e-6 단위로 같은 값 병합)
-    let bpm_table = BpmTable::build(chart.bpm_events.iter().skip(1).map(|e| e.bpm));
+    // 첫 구간 BPM이 #BPM과 같으면 헤더로 충분하다. 다르면(첫머리를 맞춘 곡) 0마디에도 적는다
+    let header_covers_first = first.is_some_and(|e| (e.bpm - initial_bpm).abs() < 5e-4);
+    let written_bpms = &chart.bpm_events[usize::from(header_covers_first)..];
+    let bpm_table = BpmTable::build(written_bpms.iter().map(|e| e.bpm));
     for (id, bpm) in &bpm_table.defs {
         let _ = writeln!(sb, "#BPM{id} {}", format_3dp(*bpm));
     }
@@ -516,7 +519,7 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
     let mut dropped_bpm = 0usize;
     let mut bpm_changes: Vec<(f64, f64)> = Vec::new();
 
-    for ev in chart.bpm_events.iter().skip(1) {
+    for ev in written_bpms {
         if !ev.bpm.is_finite() || ev.bpm <= 0.0 || !ev.measure_beat.is_finite() {
             continue;
         }

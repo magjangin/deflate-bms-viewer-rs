@@ -31,7 +31,7 @@ It is a port of `deflate-bms-viewer` (built with C#/.NET 10 + Avalonia) to **Tau
 - **File names:** forbidden characters (`<>:"/\|?*`) and control characters become `_`, names are cut to 120 characters and trailing spaces/dots are removed. `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` and `LPT1`–`LPT9` (any case, with or without extension) get a `_`, and duplicate names within one export get a number.
 
 ## Known Limitations
-- For songs whose BPM is rebuilt from the `beat` track, the beat phase (where the first beat falls) is unknown, so measure 0 is placed at audio 0 s. Such songs get no offset line, and bar lines may not match the music (note timing itself is kept).
+- For songs whose BPM is read from the `beat` track, measure 0 stays at audio 0 s and only the BPM of the opening measure is adjusted so that the first bar line falls on a measure line. The opening BPM can therefore differ from `#BPM`, and notes inside that opening measure may sit slightly off the beat lines (note timing is kept).
 - Events moved by 1/768 measure differ from their true position by up to about 1/768 measure (about 2.6 ms at 120 BPM).
 - If there are more than 255 distinct BPM values, the extra changes are not written; only a warning is shown.
 - Sync has not yet been verified against the actual game audio.
