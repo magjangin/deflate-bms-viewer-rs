@@ -27,6 +27,19 @@ import type {
 type RightTab = "bms" | "raw" | "export";
 type DiffFilter = "ALL" | "EZ" | "NM" | "HD" | "EX";
 
+const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
+
+function sanitizeSaveName(raw: string): string {
+  let s = raw.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_").trim().replace(/[. ]+$/, "");
+  if (!s) return "chart";
+  const dot = s.indexOf(".");
+  const stem = (dot === -1 ? s : s.slice(0, dot)).trimEnd();
+  if (RESERVED_DEVICE_RE.test(stem)) {
+    s = dot === -1 ? `${s}_` : `${s.slice(0, dot)}_${s.slice(dot)}`;
+  }
+  return s;
+}
+
 export default function App() {
   const [gamePath, setGamePath] = useState("");
   const [ffmpegPath, setFfmpegPath] = useState<string | null>(null);
@@ -235,10 +248,7 @@ export default function App() {
     if (!selectedSong || !currentChart || savingBms) return;
     setSavingBms(true);
     try {
-      const safeBase = `${selectedSong.id}_${currentChart.name}`.replace(
-        /[<>:"/\\|?*\x00-\x1f]/g,
-        "_",
-      );
+      const safeBase = sanitizeSaveName(`${selectedSong.id}_${currentChart.name}`);
       const target = await save({
         title: "BMS 파일 저장",
         defaultPath: `${safeBase}.bms`,
@@ -376,7 +386,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="song-list">
+          <div className="song-list" role="listbox" aria-label="곡 목록">
             {filteredSongs.map((s) => (
               <SongRow
                 key={s.id}
@@ -529,10 +539,24 @@ export default function App() {
 
           {activeTab === "raw" && (
             <div className="tab-body">
-              {currentChart ? (
-                <pre className="bms-viewer">{currentChart.rawPreviewText}</pre>
+              {detailLoading ? (
+                <div className="empty-state">
+                  <Loader2 size={18} className="spin" style={{ marginRight: 8 }} /> 차트 파싱 중...
+                </div>
               ) : (
-                <div className="empty-state">표시할 차트 정보가 없습니다.</div>
+                <>
+                  {detail && detail.chartErrors.length > 0 && (
+                    <div className="notice-box notice-error">
+                      {detail.chartErrors.length}개 차트를 읽지 못했습니다:
+                      {detail.chartErrors.map((err) => `\n· ${err}`).join("")}
+                    </div>
+                  )}
+                  {currentChart ? (
+                    <pre className="bms-viewer">{currentChart.rawPreviewText}</pre>
+                  ) : (
+                    <div className="empty-state">표시할 차트 정보가 없습니다.</div>
+                  )}
+                </>
               )}
             </div>
           )}
