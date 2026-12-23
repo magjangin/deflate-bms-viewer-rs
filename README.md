@@ -6,6 +6,7 @@
 C#/.NET 10 + Avalonia로 만든 `deflate-bms-viewer`를 **Tauri v2 + Rust + React**로 옮긴 버전입니다.
 
 ## 주요 기능
+- 곡 목록: 게임 화면처럼 맨 왼쪽에 자켓이 보이고 곡 제목·아티스트·난이도로 보여 주며, 제목·아티스트·ID로 검색됩니다.
 - `DEFLATE_Data\StreamingAssets\aa\StandaloneWindows64\` 아래의 Addressables 번들을 `defaultlocalgroup_assets__track_*.bundle`(Build `27472588` 분할 번들, 약 895 MiB) → `defaultlocalgroup_assets_all_*.bundle`(구 단일 번들) → `*track*.bundle` → `*.bundle` 순서로 탐색해 곡이 발견된 첫 번들을 읽습니다. 파일 전체를 메모리에 올리지 않고 필요한 구간만 풀어서 읽습니다.
 - `AssetBundle.m_Container`의 `Assets/_track/<ID>/...` 항목을 곡별로 묶습니다.
 - SonicBloom Koreography 차트에서 9개 레인(`hihat_1~4`, `kick_left/right`, `snare_left/right`, `drop`)을 읽고, 홀드 노트를 구분합니다. 템포 정보가 기본값(120 BPM)이면 `beat` 트랙 간격으로 실제 BPM을 다시 계산합니다.

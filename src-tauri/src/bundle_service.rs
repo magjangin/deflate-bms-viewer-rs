@@ -8,7 +8,9 @@ use base64::Engine;
 use rayon::prelude::*;
 
 use crate::beat_line_tempo;
+use crate::jackets::{self, ListRow};
 use crate::models::{BpmEvent, ChartSlot, ParsedChart, ParsedNote, SongEntry};
+use crate::titles;
 use crate::unity_bundle::{
     AssetValue, SerializedFileIndex, UnityBundle, CLASS_ASSET_BUNDLE, CLASS_SPRITE, CLASS_TEXTURE2D,
 };
@@ -163,8 +165,9 @@ pub fn open_library_bundle(input_path: &str) -> Result<(BundleSession, Vec<SongE
     for candidate in candidates {
         match BundleSession::open(&candidate) {
             Ok(session) => {
-                let songs = scan_songs(&session);
+                let mut songs = scan_songs(&session);
                 if !songs.is_empty() {
+                    titles::apply(&mut songs, &session.bundle_path);
                     return Ok((session, songs));
                 }
                 if first_empty.is_none() {
@@ -412,6 +415,7 @@ pub fn scan_songs(session: &BundleSession) -> Vec<SongEntry> {
                 cover_container_path,
                 audio_path_id,
                 audio_container_path,
+                row: ListRow::default(),
             })
         })
         .collect();
@@ -727,9 +731,12 @@ pub fn load_chart(
     })
 }
 
-/// Texture2D(또는 Sprite → Texture2D)에서 상하 반전 RGBA → PNG 바이트 추출
+/// Texture2D(또는 Sprite → Texture2D)에서 상하 반전 RGBA → PNG 바이트 추출.
+/// 채보 번들에 커버가 없는 곡은 곡 목록에 보이는 자켓을 쓴다.
 pub fn extract_cover_png(session: &BundleSession, song: &SongEntry) -> Option<Vec<u8>> {
-    let cover_pid = song.cover_path_id?;
+    let Some(cover_pid) = song.cover_path_id else {
+        return jackets::full_png(song.row.jacket.as_ref()?).ok()?;
+    };
     let info = session.sf_index.get_object(cover_pid)?;
     let sf_bytes = session.sf_bytes();
 

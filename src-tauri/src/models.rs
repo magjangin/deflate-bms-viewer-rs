@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::jackets::ListRow;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChartSlot {
@@ -22,6 +24,8 @@ pub struct SongEntry {
     pub cover_container_path: Option<String>,
     pub audio_path_id: Option<i64>,
     pub audio_container_path: Option<String>,
+    /// 곡 목록에 보일 것
+    pub row: ListRow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

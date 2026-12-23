@@ -14,6 +14,7 @@ import {
   Search,
   Square,
 } from "lucide-react";
+import { fullTitle, SongRow } from "./SongRow";
 import type {
   ChartViewItem,
   ExtractBatchResult,
@@ -25,14 +26,6 @@ import type {
 
 type RightTab = "bms" | "raw" | "export";
 type DiffFilter = "ALL" | "EZ" | "NM" | "HD" | "EX";
-
-function diffBadgeClass(diff: string): string {
-  const d = diff.toUpperCase();
-  if (d === "EZ" || d === "EASY") return "badge badge-ez";
-  if (d === "NM" || d === "NORMAL") return "badge badge-nm";
-  if (d === "HD" || d === "HARD") return "badge badge-hd";
-  return "badge badge-ex";
-}
 
 export default function App() {
   const [gamePath, setGamePath] = useState("");
@@ -182,6 +175,8 @@ export default function App() {
       return (
         s.id.toLowerCase().includes(q) ||
         s.title.toLowerCase().includes(q) ||
+        s.row.title.toLowerCase().includes(q) ||
+        s.row.artist?.toLowerCase().includes(q) ||
         s.charts.some((c) => c.name.toLowerCase().includes(q))
       );
     });
@@ -350,7 +345,7 @@ export default function App() {
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="ID, 곡명, 차트명 검색..."
+                placeholder="제목, 아티스트, ID, 차트명 검색..."
               />
             </div>
 
@@ -382,43 +377,17 @@ export default function App() {
           </div>
 
           <div className="song-list">
-            {filteredSongs.map((s) => {
-              const isSelected = s.id === selectedSongId;
-              const isChecked = checkedIds.has(s.id);
-              return (
-                <div
-                  key={s.id}
-                  className={`song-row ${isSelected ? "selected" : ""}`}
-                  onClick={() => selectSong(s.id)}
-                >
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={() => toggleCheck(s.id)}
-                  />
-                  <div style={{ minWidth: 0 }}>
-                    <div className="song-title">
-                      {s.id} - {s.title}
-                    </div>
-                    <div className="song-meta">
-                      차트 {s.charts.length}개 · 오디오 {s.audioPathId ? "O" : "X"} · 커버{" "}
-                      {s.coverPathId ? "O" : "X"}
-                    </div>
-                  </div>
-                  <div className="badge-group">
-                    {s.charts.map((c) => (
-                      <span
-                        key={`${c.difficulty}-${c.containerPath}`}
-                        className={diffBadgeClass(c.difficulty)}
-                      >
-                        {c.difficulty}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
+            {filteredSongs.map((s) => (
+              <SongRow
+                key={s.id}
+                id={s.id}
+                row={s.row}
+                selected={selectedSongId === s.id}
+                checked={checkedIds.has(s.id)}
+                onSelect={() => selectSong(s.id)}
+                onCheck={() => toggleCheck(s.id)}
+              />
+            ))}
             {filteredSongs.length === 0 && (
               <div className="empty-state" style={{ padding: 24 }}>
                 {loading ? "스캔 중..." : "표시할 곡이 없습니다."}
@@ -440,12 +409,13 @@ export default function App() {
             </div>
             <div className="detail-meta">
               <div className="detail-title">
-                {selectedSong ? `${selectedSong.id} - ${selectedSong.title}` : "곡을 선택하세요"}
+                {selectedSong ? fullTitle(selectedSong.row) : "곡을 선택하세요"}
               </div>
               <div className="detail-sub">
                 {selectedSong && (
                   <>
-                    <span>차트 {selectedSong.charts.length}개</span>
+                    <span>{selectedSong.id}</span>
+                    <span>· 차트 {selectedSong.charts.length}개</span>
                     {selectedSong.audioContainerPath && (
                       <span>· 오디오: {selectedSong.audioContainerPath}</span>
                     )}

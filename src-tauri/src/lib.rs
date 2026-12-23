@@ -1,8 +1,10 @@
 mod beat_line_tempo;
 mod bms_exporter;
 mod bundle_service;
+mod jackets;
 mod media_exporter;
 mod models;
+mod titles;
 mod unity_bundle;
 
 use std::collections::{HashMap, HashSet};
@@ -14,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rayon::prelude::*;
-use tauri::State;
+use tauri::{Manager, State};
 
 use bundle_service::BundleSession;
 use models::{
@@ -221,6 +223,16 @@ pub fn run() {
             session: Mutex::new(None),
             songs_by_id: Mutex::new(HashMap::new()),
             scan_gen: AtomicU64::new(0),
+        })
+        .register_asynchronous_uri_scheme_protocol(jackets::SCHEME, {
+            let loader = jackets::JacketLoader::new("deflate");
+            move |context, request, responder| {
+                let state = context.app_handle().state::<AppState>();
+                jackets::serve(&loader, &request, responder, |id| {
+                    let songs = state.songs_by_id.lock().unwrap_or_else(|e| e.into_inner());
+                    songs.get(id)?.row.jacket.clone()
+                });
+            }
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
