@@ -269,6 +269,11 @@ export default function App() {
 
   async function runExport(ids: string[]) {
     if (exporting || ids.length === 0) return;
+    if (audioFormats.length === 0 && !includeBms && !includeCover && !includeInfo) {
+      setActiveTab("export");
+      setStatus("추출할 항목을 하나 이상 선택하세요.");
+      return;
+    }
     let outDir: string | string[] | null;
     try {
       outDir = await open({

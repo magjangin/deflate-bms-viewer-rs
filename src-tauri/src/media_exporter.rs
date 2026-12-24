@@ -99,7 +99,10 @@ fn is_reserved_device_name(name: &str) -> bool {
         .unwrap_or(name)
         .trim_end()
         .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     match (stem.get(..3), stem.get(3..)) {
@@ -160,30 +163,30 @@ fn write_audio_formats(
     ffmpeg: &Path,
     out_base: &Path,
     formats: &[String],
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, String> {
     let temp_fsb = unique_temp_path("fsb");
     fs::write(&temp_fsb, fsb_bytes).map_err(|e| format!("임시 FSB 저장 실패: {e}"))?;
 
     let mut written = Vec::new();
     let mut seen_formats = HashSet::new();
-    let res: Result<(), String> = (|| {
-        for fmt in formats {
-            let f = fmt.trim().to_ascii_lowercase();
-            if !matches!(f.as_str(), "ogg" | "mp3" | "wav" | "flac") {
-                continue;
-            }
-            if !seen_formats.insert(f.clone()) {
-                continue;
-            }
-            let out_path = out_base.with_extension(&f);
-            convert_fsb_with_ffmpeg(ffmpeg, &temp_fsb, &out_path, &f)?;
-            written.push(out_path.to_string_lossy().to_string());
+    for fmt in formats {
+        let f = fmt.trim().to_ascii_lowercase();
+        if !matches!(f.as_str(), "ogg" | "mp3" | "wav" | "flac") {
+            continue;
         }
-        Ok(())
-    })();
+        if !seen_formats.insert(f.clone()) {
+            continue;
+        }
+        let out_path = out_base.with_extension(&f);
+        if let Err(e) = convert_fsb_with_ffmpeg(ffmpeg, &temp_fsb, &out_path, &f) {
+            warnings.push(e);
+            continue;
+        }
+        written.push(out_path.to_string_lossy().to_string());
+    }
 
     let _ = fs::remove_file(&temp_fsb);
-    res?;
     Ok(written)
 }
 
@@ -230,7 +233,13 @@ fn export_single_song(
     if !options.formats.is_empty() {
         if let Some(fsb_bytes) = bundle_service::extract_audio_fsb(session, song) {
             if let Some(ff) = ffmpeg {
-                match write_audio_formats(&fsb_bytes, ff, &dir.join("music"), &options.formats) {
+                match write_audio_formats(
+                    &fsb_bytes,
+                    ff,
+                    &dir.join("music"),
+                    &options.formats,
+                    &mut warnings,
+                ) {
                     Ok(files) => exported_files.extend(files),
                     Err(e) => warnings.push(e),
                 }
@@ -394,7 +403,8 @@ mod tests {
     #[test]
     fn sanitize_handles_reserved_device_names_case_insensitively() {
         for n in [
-            "CON", "prn", "Aux", "nul", "COM1", "com5", "Com9", "LPT1", "lpt3", "LPT9",
+            "CON", "prn", "Aux", "nul", "CONIN$", "conout$", "COM1", "com5", "Com9", "LPT1",
+            "lpt3", "LPT9",
         ] {
             let s = sanitize_file_name(n);
             assert_ne!(s.to_ascii_uppercase(), n.to_ascii_uppercase(), "{n}");

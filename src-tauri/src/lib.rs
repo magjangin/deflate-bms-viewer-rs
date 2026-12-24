@@ -187,7 +187,7 @@ async fn export_songs(
     if songs.is_empty() {
         return Err("추출할 곡이 없습니다.".into());
     }
-    let out_path = PathBuf::from(output_dir);
+    let out_path = PathBuf::from(output_dir.trim());
 
     tauri::async_runtime::spawn_blocking(move || {
         media_exporter::export_batch(&session, &songs, &out_path, &options)
@@ -198,16 +198,20 @@ async fn export_songs(
 
 #[tauri::command]
 fn save_text_file(path: String, content: String) -> Result<usize, String> {
+    let target = path.trim();
+    if target.is_empty() {
+        return Err("저장 경로가 비어 있습니다.".into());
+    }
     let bytes = content.as_bytes();
-    fs::write(&path, bytes).map_err(|e| format!("파일 저장 실패: {e}"))?;
+    fs::write(target, bytes).map_err(|e| format!("파일 저장 실패: {e}"))?;
     Ok(bytes.len())
 }
 
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if !p.exists() {
-        return Err(format!("경로가 존재하지 않습니다: {path}"));
+    let p = Path::new(path.trim());
+    if !p.is_dir() {
+        return Err(format!("폴더가 존재하지 않습니다: {path}"));
     }
     Command::new("explorer")
         .arg(p)
