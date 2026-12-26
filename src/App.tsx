@@ -27,7 +27,7 @@ import type {
 type RightTab = "bms" | "raw" | "export";
 type DiffFilter = "ALL" | "EZ" | "NM" | "HD" | "EX";
 
-const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
+const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
 
 function sanitizeSaveName(raw: string): string {
   let s = raw.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_").trim().replace(/[. ]+$/, "");
@@ -200,9 +200,11 @@ export default function App() {
     [songs, selectedSongId],
   );
 
+  const activeDetail = detail && detail.songId === selectedSongId ? detail : null;
+
   const currentChart: ChartViewItem | null =
-    detail && detail.charts.length > 0
-      ? detail.charts[Math.min(selectedChartIdx, detail.charts.length - 1)]
+    activeDetail && activeDetail.charts.length > 0
+      ? activeDetail.charts[Math.min(selectedChartIdx, activeDetail.charts.length - 1)]
       : null;
 
   function toggleCheck(id: string) {
@@ -245,7 +247,7 @@ export default function App() {
   }
 
   async function saveBmsFile() {
-    if (!selectedSong || !currentChart || savingBms) return;
+    if (!selectedSong || !currentChart || savingBms || detailLoading) return;
     setSavingBms(true);
     try {
       const safeBase = sanitizeSaveName(`${selectedSong.id}_${currentChart.name}`);
@@ -414,8 +416,8 @@ export default function App() {
         <section className="right-pane">
           <div className="detail-header">
             <div className="cover-box">
-              {detail?.coverDataUrl ? (
-                <img src={detail.coverDataUrl} alt={selectedSong?.title ?? "cover"} />
+              {activeDetail?.coverDataUrl ? (
+                <img src={activeDetail.coverDataUrl} alt={selectedSong?.title ?? "cover"} />
               ) : detailLoading ? (
                 <Loader2 size={18} className="spin" />
               ) : (
@@ -489,21 +491,21 @@ export default function App() {
 
           {activeTab === "bms" && (
             <div className="tab-body">
-              {!detailLoading && detail && detail.chartErrors.length > 0 && (
+              {!detailLoading && activeDetail && activeDetail.chartErrors.length > 0 && (
                 <div className="notice-box notice-error">
-                  {detail.chartErrors.length}개 차트를 읽지 못했습니다:
-                  {detail.chartErrors.map((err) => `\n· ${err}`).join("")}
+                  {activeDetail.chartErrors.length}개 차트를 읽지 못했습니다:
+                  {activeDetail.chartErrors.map((err) => `\n· ${err}`).join("")}
                 </div>
               )}
               {detailLoading ? (
                 <div className="empty-state">
                   <Loader2 size={18} className="spin" style={{ marginRight: 8 }} /> 차트 파싱 중...
                 </div>
-              ) : detail && detail.charts.length > 0 && currentChart ? (
+              ) : activeDetail && activeDetail.charts.length > 0 && currentChart ? (
                 <>
                   <div className="diff-bar">
                     <div className="cat-pills">
-                      {detail.charts.map((c, idx) => (
+                      {activeDetail.charts.map((c, idx) => (
                         <button
                           key={`${c.difficulty}-${c.name}-${idx}`}
                           className={`pill ${idx === selectedChartIdx ? "active" : ""}`}
@@ -550,10 +552,10 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  {detail && detail.chartErrors.length > 0 && (
+                  {activeDetail && activeDetail.chartErrors.length > 0 && (
                     <div className="notice-box notice-error">
-                      {detail.chartErrors.length}개 차트를 읽지 못했습니다:
-                      {detail.chartErrors.map((err) => `\n· ${err}`).join("")}
+                      {activeDetail.chartErrors.length}개 차트를 읽지 못했습니다:
+                      {activeDetail.chartErrors.map((err) => `\n· ${err}`).join("")}
                     </div>
                   )}
                   {currentChart ? (
