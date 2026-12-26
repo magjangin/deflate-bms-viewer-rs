@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -158,6 +159,13 @@ pub fn convert_fsb_with_ffmpeg(
     Ok(())
 }
 
+fn temp_audio_path(out_base: &Path, ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = OsString::from(out_base.as_os_str());
+    os.push(format!(".tmp_{}_{}.{ext}", std::process::id(), seq));
+    PathBuf::from(os)
+}
+
 fn write_audio_formats(
     fsb_bytes: &[u8],
     ffmpeg: &Path,
@@ -179,8 +187,15 @@ fn write_audio_formats(
             continue;
         }
         let out_path = out_base.with_extension(&f);
-        if let Err(e) = convert_fsb_with_ffmpeg(ffmpeg, &temp_fsb, &out_path, &f) {
+        let temp_out = temp_audio_path(out_base, &f);
+        if let Err(e) = convert_fsb_with_ffmpeg(ffmpeg, &temp_fsb, &temp_out, &f) {
+            let _ = fs::remove_file(&temp_out);
             warnings.push(e);
+            continue;
+        }
+        if let Err(e) = fs::rename(&temp_out, &out_path) {
+            let _ = fs::remove_file(&temp_out);
+            warnings.push(format!("음원 파일 저장 실패 ({f}): {e}"));
             continue;
         }
         written.push(out_path.to_string_lossy().to_string());
