@@ -44,6 +44,8 @@ npx tauri build --no-bundle
 # 출력: H:\source\repos\deflate-bms-viewer-rs\src-tauri\target\release\deflate-bms-viewer-rs.exe
 ```
 
+> **쓰는 실행 파일은 `publish\deflate-bms-viewer-rs.exe`에 둔다(Git 제외, 2026-12-26):** `src-tauri\target`은 디스크를 정리할 때 통째로 지워져 EXE까지 두 번 사라졌다. 새로 빌드하면 `target\release`의 EXE를 `publish`로 복사한다.
+
 ## BPM은 가로줄(beat 트랙)에서 읽는다 (2026-12-22 확인)
 
 곡 대부분(355채보 중 346개)은 `mTempoSections`가 만들다 만 기본값(한 박 22050샘플)이라 진짜 BPM은 `beat` 트랙에만 있다. 구현은 `src-tauri/src/beat_line_tempo.rs`.
