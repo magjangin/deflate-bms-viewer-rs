@@ -179,7 +179,12 @@ fn chart_seconds_at(beat: f64, initial_bpm: f64, changes: &[(f64, f64)]) -> f64 
 
 /// BPM 값 키 (1e-6 단위 반올림으로 부동소수 잡음만 같은 값으로 묶는다)
 fn bpm_key(bpm: f64) -> i64 {
-    (bpm * 1_000_000.0).round() as i64
+    if !bpm.is_finite() || bpm <= 0.0 {
+        return 0;
+    }
+    (bpm * 1_000_000.0)
+        .round()
+        .clamp(i64::MIN as f64, (i64::MAX - 1024) as f64) as i64
 }
 
 struct BpmTable {
@@ -287,6 +292,9 @@ impl<'a> EventGrid<'a> {
 /// 마디 안 위치를 놓을 768분할 칸(마디 끝이면 768). 192분할로 반올림하면 1/128·1/256마디나 5·7연음이
 /// 최대 1/384마디 어긋난다(줄 길이는 `render`가 최대공약수로 줄이므로 길어지지 않는다).
 fn fine_tick(pos: f64) -> usize {
+    if !pos.is_finite() || pos <= 0.0 {
+        return 0;
+    }
     (pos * FINE_TICKS as f64).round().max(0.0) as usize
 }
 

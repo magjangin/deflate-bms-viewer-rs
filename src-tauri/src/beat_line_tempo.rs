@@ -12,13 +12,21 @@ struct Run {
 
 /// 줄이 모자라면 `None`. 첫 값은 가장 긴 구간의 BPM(화면·헤더 표시용)이다.
 pub fn infer(line_samples: &[i32], sample_rate: i32) -> Option<(f64, Vec<BpmEvent>)> {
+    if sample_rate <= 0 {
+        return None;
+    }
     let rate = sample_rate as f64;
     // 겹쳐 찍힌 줄은 하나로 본다. 1ms 안쪽에서 시작하면 0에서 시작한 것으로 본다.
     let mut sorted = line_samples.to_vec();
     sorted.sort_unstable();
     let mut lines: Vec<i32> = Vec::with_capacity(sorted.len());
+    let min_gap = (sample_rate / 20) as i64;
     for s in sorted {
-        if s >= 0 && lines.last().is_none_or(|&last| s - last > sample_rate / 20) {
+        if s >= 0
+            && lines
+                .last()
+                .is_none_or(|&last| (s as i64 - last as i64) > min_gap)
+        {
             lines.push(if s <= sample_rate / 1000 { 0 } else { s });
         }
     }
@@ -32,12 +40,18 @@ pub fn infer(line_samples: &[i32], sample_rate: i32) -> Option<(f64, Vec<BpmEven
         interval: 0.0,
     };
     for run in split_runs(&lines, rate) {
-        if run.count > main.count {
+        if run.count > main.count && run.interval.is_finite() && run.interval > 0.0 {
             main = run;
         }
     }
+    if main.count == 0 || !main.interval.is_finite() || main.interval <= 0.0 {
+        return None;
+    }
     let mut beats_per_line = 1.0;
     let mut main_bpm = 60.0 * rate / main.interval;
+    if !main_bpm.is_finite() || main_bpm <= 0.0 {
+        return None;
+    }
     while main_bpm < 65.0 {
         main_bpm *= 2.0;
         beats_per_line *= 2.0;
@@ -47,6 +61,9 @@ pub fn infer(line_samples: &[i32], sample_rate: i32) -> Option<(f64, Vec<BpmEven
         beats_per_line /= 2.0;
     }
     main_bpm = snap(main_bpm);
+    if !main_bpm.is_finite() || main_bpm <= 0.0 {
+        return None;
+    }
 
     let mut events = Vec::new();
     let mut measure = 0.0;
@@ -54,28 +71,48 @@ pub fn infer(line_samples: &[i32], sample_rate: i32) -> Option<(f64, Vec<BpmEven
     if lines[0] > 0 {
         // 0마디는 음원 시작에 둔 채(모드는 오프셋을 읽지 않는다) 첫머리 BPM만 조절해 가로줄을 마디 선에 맞춘다
         let measure_samples = 240.0 * rate / main_bpm;
+        if !measure_samples.is_finite() || measure_samples <= 0.0 {
+            return None;
+        }
         first = (0..lines.len()).find(|&i| {
             lines[i] as f64 >= measure_samples / 2.0 && (i as f64 * beats_per_line) % 4.0 == 0.0
         })?;
         let lead_samples = lines[first] as f64;
+        if lead_samples <= 0.0 {
+            return None;
+        }
         measure = (lead_samples / measure_samples).round().max(1.0);
         let lead_spb = lead_samples / (measure * 4.0);
+        let lead_bpm = 60.0 * rate / lead_spb;
+        if !lead_spb.is_finite() || lead_spb <= 0.0 || !lead_bpm.is_finite() || lead_bpm <= 0.0 {
+            return None;
+        }
         events.push(BpmEvent {
             time_sec: 0.0,
             measure_beat: 0.0,
-            bpm: 60.0 * rate / lead_spb,
+            bpm: lead_bpm,
             start_sample: 0,
             samples_per_beat: lead_spb,
         });
     }
 
     for run in split_runs(&lines[first..], rate) {
+        if !run.interval.is_finite() || run.interval <= 0.0 {
+            continue;
+        }
         // 줄이 빠지거나(배수 간격) 1~2ms 흔들린 것은 템포 변화가 아니다. 노트는 원래 박자를 그대로 따른다
         let ratio = run.interval / main.interval;
+        if !ratio.is_finite() || ratio <= 0.0 {
+            continue;
+        }
         let step = if ratio >= 1.0 {
             ratio.round()
         } else {
-            1.0 / (1.0 / ratio).round()
+            let inv = (1.0 / ratio).round();
+            if inv <= 0.0 {
+                continue;
+            }
+            1.0 / inv
         };
         let drift = (run.interval - step * main.interval).abs() * run.count as f64;
         let (beats, bpm) = if drift <= rate / 500.0 {
@@ -86,16 +123,25 @@ pub fn infer(line_samples: &[i32], sample_rate: i32) -> Option<(f64, Vec<BpmEven
                 snap(60.0 * rate * beats_per_line / run.interval),
             )
         };
+        if !bpm.is_finite() || bpm <= 0.0 {
+            continue;
+        }
         if events.last().is_none_or(|e: &BpmEvent| e.bpm != bpm) {
-            events.push(BpmEvent {
-                time_sec: run.start_sample as f64 / rate,
-                measure_beat: measure,
-                bpm,
-                start_sample: run.start_sample,
-                samples_per_beat: 60.0 * rate / bpm,
-            });
+            let spb = 60.0 * rate / bpm;
+            if spb.is_finite() && spb > 0.0 {
+                events.push(BpmEvent {
+                    time_sec: run.start_sample as f64 / rate,
+                    measure_beat: measure,
+                    bpm,
+                    start_sample: run.start_sample,
+                    samples_per_beat: spb,
+                });
+            }
         }
         measure += beats * run.count as f64 / 4.0;
+    }
+    if events.is_empty() {
+        return None;
     }
     Some((main_bpm, events))
 }
@@ -105,11 +151,12 @@ fn split_runs(lines: &[i32], rate: f64) -> Vec<Run> {
     let tolerance = rate / 1000.0 + 1.0;
     let mut runs: Vec<Run> = Vec::new();
     for pair in lines.windows(2) {
-        let interval = (pair[1] - pair[0]) as f64;
+        let interval = (pair[1] as i64 - pair[0] as i64) as f64;
         match runs.last_mut() {
             Some(last) if (last.interval - interval).abs() <= tolerance => {
                 last.count += 1;
-                last.interval = (pair[1] - last.start_sample) as f64 / last.count as f64;
+                last.interval = (pair[1] as i64 - last.start_sample as i64) as f64
+                    / last.count as f64;
             }
             _ => runs.push(Run {
                 start_sample: pair[0],
@@ -123,6 +170,9 @@ fn split_runs(lines: &[i32], rate: f64) -> Vec<Run> {
 
 /// 줄 위치가 정수 샘플(일부 곡은 1ms)로 잘려 생긴 오차를 지운다. 게임 곡은 모두 정수 또는 .5 BPM이다.
 fn snap(bpm: f64) -> f64 {
+    if !bpm.is_finite() || bpm <= 0.0 {
+        return bpm;
+    }
     let snapped = (bpm * 2.0).round() / 2.0;
     if (snapped / bpm - 1.0).abs() < 5e-5 {
         snapped
@@ -223,5 +273,12 @@ mod tests {
     #[test]
     fn too_few_lines_are_ignored() {
         assert!(infer(&[0, 22050, 22051, 44100], RATE).is_none());
+    }
+
+    #[test]
+    fn invalid_sample_rate_returns_none_without_hanging() {
+        let track = lines(0.0, &[(16, beat(120.0))]);
+        assert!(infer(&track, 0).is_none());
+        assert!(infer(&track, -44100).is_none());
     }
 }

@@ -346,6 +346,7 @@ pub struct UnityBundle {
 const MAX_HEADER_CSTRING_LEN: usize = 4096;
 const MAX_COMP_INFO_SIZE: usize = 64 * 1024 * 1024;
 const MAX_UNCOMP_INFO_SIZE: usize = 256 * 1024 * 1024;
+const MAX_TYPE_TREE_DEPTH: usize = 64;
 
 fn read_cstring_from_file(f: &mut File) -> Result<String, String> {
     let mut bytes = Vec::new();
@@ -525,7 +526,7 @@ impl UnityBundle {
             let c_len = blk.comp_size as usize;
             if c_len > comp_buf.capacity() {
                 comp_buf
-                    .try_reserve(c_len - comp_buf.len())
+                    .try_reserve(c_len.saturating_sub(comp_buf.len()))
                     .map_err(|e| format!("블록 읽기 버퍼 할당 실패 ({c_len} 바이트): {e}"))?;
             }
             f.seek(SeekFrom::Start(blk.comp_offset))
@@ -606,7 +607,7 @@ impl UnityBundle {
             let c_len = blk.comp_size as usize;
             if c_len > comp_buf.capacity() {
                 comp_buf
-                    .try_reserve(c_len - comp_buf.len())
+                    .try_reserve(c_len.saturating_sub(comp_buf.len()))
                     .map_err(|e| format!("스트리밍 블록 버퍼 할당 실패 ({c_len} 바이트): {e}"))?;
             }
             f.seek(SeekFrom::Start(blk.comp_offset))
@@ -941,7 +942,7 @@ impl SerializedFileIndex {
         }
         let slice = &data[obj.byte_start..end];
         let mut r = BinReader::new(slice, self.big_endian);
-        let (val, _) = read_node(&mut r, &stype.nodes, 0)?;
+        let (val, _) = read_node(&mut r, &stype.nodes, 0, 0)?;
         Ok(val)
     }
 }
@@ -959,7 +960,11 @@ fn read_node(
     r: &mut BinReader<'_>,
     nodes: &[TypeTreeNode],
     idx: usize,
+    depth: usize,
 ) -> Result<(AssetValue, usize), String> {
+    if depth > MAX_TYPE_TREE_DEPTH {
+        return Err(format!("TypeTree 깊이가 상한({MAX_TYPE_TREE_DEPTH})을 초과했습니다."));
+    }
     let node = &nodes[idx];
     let end = subtree_end(nodes, idx);
     let align = (node.meta_flag & 0x4000) != 0;
@@ -1000,9 +1005,16 @@ fn read_node(
                     }
                     return Ok((AssetValue::Bytes(bytes), end));
                 }
-                let mut items = Vec::with_capacity(len.min(65536));
-                for _ in 0..len {
-                    let (v, _) = read_node(r, nodes, elem_idx)?;
+                let mut items = Vec::new();
+                items
+                    .try_reserve(len.min(65536))
+                    .map_err(|e| format!("배열 버퍼 할당 실패: {e}"))?;
+                for i in 0..len {
+                    let before = r.pos;
+                    let (v, _) = read_node(r, nodes, elem_idx, depth + 1)?;
+                    if i == 0 && r.pos == before && len > 65536 {
+                        return Err("0바이트 원소로 이루어진 거대한 배열을 거부했습니다.".into());
+                    }
                     items.push(v);
                 }
                 AssetValue::Array(items)
@@ -1015,7 +1027,7 @@ fn read_node(
             let mut c = idx + 1;
             while c < end {
                 let child_name = nodes[c].field_name.clone();
-                let (cv, next_c) = read_node(r, nodes, c)?;
+                let (cv, next_c) = read_node(r, nodes, c, depth + 1)?;
                 map.insert(child_name, cv);
                 c = next_c;
             }
@@ -1080,7 +1092,7 @@ mod lzma_block_tests {
         }];
         let neg_bytes = (-1i32).to_le_bytes();
         let mut r = BinReader::new(&neg_bytes, false);
-        assert!(read_node(&mut r, &string_nodes, 0).is_err());
+        assert!(read_node(&mut r, &string_nodes, 0, 0).is_err());
 
         let array_nodes = [
             TypeTreeNode {
@@ -1104,7 +1116,24 @@ mod lzma_block_tests {
         ];
         let max_bytes = i32::MAX.to_le_bytes();
         let mut r = BinReader::new(&max_bytes, false);
-        assert!(read_node(&mut r, &array_nodes, 0).is_err());
+        assert!(read_node(&mut r, &array_nodes, 0, 0).is_err());
+
+        let mut huge_zero_elem = Vec::with_capacity(70_000);
+        huge_zero_elem.extend_from_slice(&(65_537i32).to_le_bytes());
+        huge_zero_elem.resize(70_000, 0);
+        let mut r = BinReader::new(&huge_zero_elem, false);
+        assert!(read_node(&mut r, &array_nodes, 0, 0).is_err());
+
+        let deep_nodes: Vec<TypeTreeNode> = (0..=(MAX_TYPE_TREE_DEPTH + 2))
+            .map(|lvl| TypeTreeNode {
+                level: lvl as u8,
+                type_name: "Obj".into(),
+                field_name: format!("f{lvl}"),
+                meta_flag: 0,
+            })
+            .collect();
+        let mut r = BinReader::new(&[], false);
+        assert!(read_node(&mut r, &deep_nodes, 0, 0).is_err());
     }
 
     #[test]

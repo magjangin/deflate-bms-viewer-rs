@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
@@ -13,6 +15,53 @@ use crate::bundle_service::{self, BundleSession};
 use crate::models::{ExtractBatchResult, ExtractOptions, SongEntry, SongExportResult};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn defuse(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn sibling_temp_path(target: &Path, ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = OsString::from(target.as_os_str());
+    os.push(format!(".tmp_{}_{}.{ext}", std::process::id(), seq));
+    PathBuf::from(os)
+}
+
+/// 대상과 같은 디렉터리에 임시 파일을 쓴 뒤 `fs::rename`으로 원자적 교체한다.
+/// 실패하거나 중간에 중단되면 임시 파일을 정리한다.
+pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = TempFileGuard::new(sibling_temp_path(target, "part"));
+    fs::write(temp.path(), bytes)?;
+    fs::rename(temp.path(), target)?;
+    temp.defuse();
+    Ok(())
+}
 
 fn unique_temp_path(ext: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -147,23 +196,72 @@ pub fn convert_fsb_with_ffmpeg(
             cmd.args(["-c:a", "libvorbis", "-q:a", "8"]);
         }
     }
-    cmd.arg(output_path);
+    cmd.arg(output_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("FFmpeg 실행 실패: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("FFmpeg 변환 실패 ({format}): {}", stderr.trim()));
+    run_command_with_timeout(&mut cmd, FFMPEG_TIMEOUT, &format!("FFmpeg 변환 ({format})"))
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{label} 실행 실패: {e}"))?;
+
+    let stderr_handle = child.stderr.take().map(|err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(MAX_FFMPEG_STDERR_BYTES as u64).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "{label} 시간 초과 ({}초)",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("{label} 대기 실패: {e}"));
+            }
+        }
+    };
+
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!("{label} 실패: {}", stderr.trim()));
     }
     Ok(())
 }
 
 fn temp_audio_path(out_base: &Path, ext: &str) -> PathBuf {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut os = OsString::from(out_base.as_os_str());
-    os.push(format!(".tmp_{}_{}.{ext}", std::process::id(), seq));
-    PathBuf::from(os)
+    sibling_temp_path(out_base, ext)
 }
 
 fn write_audio_formats(
@@ -173,8 +271,8 @@ fn write_audio_formats(
     formats: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, String> {
-    let temp_fsb = unique_temp_path("fsb");
-    fs::write(&temp_fsb, fsb_bytes).map_err(|e| format!("임시 FSB 저장 실패: {e}"))?;
+    let temp_fsb = TempFileGuard::new(unique_temp_path("fsb"));
+    fs::write(temp_fsb.path(), fsb_bytes).map_err(|e| format!("임시 FSB 저장 실패: {e}"))?;
 
     let mut written = Vec::new();
     let mut seen_formats = HashSet::new();
@@ -187,21 +285,19 @@ fn write_audio_formats(
             continue;
         }
         let out_path = out_base.with_extension(&f);
-        let temp_out = temp_audio_path(out_base, &f);
-        if let Err(e) = convert_fsb_with_ffmpeg(ffmpeg, &temp_fsb, &temp_out, &f) {
-            let _ = fs::remove_file(&temp_out);
+        let temp_out = TempFileGuard::new(temp_audio_path(out_base, &f));
+        if let Err(e) = convert_fsb_with_ffmpeg(ffmpeg, temp_fsb.path(), temp_out.path(), &f) {
             warnings.push(e);
             continue;
         }
-        if let Err(e) = fs::rename(&temp_out, &out_path) {
-            let _ = fs::remove_file(&temp_out);
+        if let Err(e) = fs::rename(temp_out.path(), &out_path) {
             warnings.push(format!("음원 파일 저장 실패 ({f}): {e}"));
             continue;
         }
+        temp_out.defuse();
         written.push(out_path.to_string_lossy().to_string());
     }
 
-    let _ = fs::remove_file(&temp_fsb);
     Ok(written)
 }
 
@@ -235,7 +331,7 @@ fn export_single_song(
     if options.include_cover {
         if let Some(png_bytes) = bundle_service::extract_cover_png(session, song) {
             let p = dir.join("cover.png");
-            match fs::write(&p, &png_bytes) {
+            match write_atomic(&p, &png_bytes) {
                 Ok(()) => exported_files.push(p.to_string_lossy().to_string()),
                 Err(e) => warnings.push(format!("cover.png 저장에 실패했습니다: {e}")),
             }
@@ -299,7 +395,7 @@ fn export_single_song(
                             dup += 1;
                         }
                         let p = dir.join(&candidate);
-                        match fs::write(&p, bms.as_bytes()) {
+                        match write_atomic(&p, bms.as_bytes()) {
                             Ok(()) => {
                                 exported_files.push(p.to_string_lossy().to_string());
                                 bms_count += 1;
@@ -327,7 +423,7 @@ fn export_single_song(
         match serde_json::to_string_pretty(&info_obj) {
             Ok(json) => {
                 let p = dir.join("info.json");
-                match fs::write(&p, json.as_bytes()) {
+                match write_atomic(&p, json.as_bytes()) {
                     Ok(()) => exported_files.push(p.to_string_lossy().to_string()),
                     Err(e) => warnings.push(format!("info.json 저장 실패: {e}")),
                 }
@@ -432,5 +528,46 @@ mod tests {
         assert_eq!(sanitize_file_name("  trailing. . "), "trailing");
         assert_eq!(sanitize_file_name("..."), "untitled");
         assert_eq!(sanitize_file_name(&"가".repeat(200)).chars().count(), 120);
+    }
+
+    #[test]
+    fn write_atomic_replaces_target_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "deflate_bms_rs_atomic_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("chart.bms");
+        write_atomic(&target, b"first").unwrap();
+        write_atomic(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_file_guard_removes_file_unless_defused() {
+        let dir = std::env::temp_dir();
+        let dropped = dir.join(format!("deflate_bms_rs_guard_drop_{}.tmp", std::process::id()));
+        fs::write(&dropped, b"x").unwrap();
+        {
+            let _g = TempFileGuard::new(dropped.clone());
+        }
+        assert!(!dropped.exists());
+
+        let kept = dir.join(format!("deflate_bms_rs_guard_keep_{}.tmp", std::process::id()));
+        fs::write(&kept, b"y").unwrap();
+        {
+            let g = TempFileGuard::new(kept.clone());
+            g.defuse();
+        }
+        assert!(kept.exists());
+        let _ = fs::remove_file(&kept);
     }
 }

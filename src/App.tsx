@@ -71,6 +71,7 @@ export default function App() {
   const [status, setStatus] = useState("초기화 중...");
   const scanReqRef = useRef(0);
   const detailReqRef = useRef(0);
+  const exportingRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -87,6 +88,8 @@ export default function App() {
     })();
     return () => {
       cancelled = true;
+      scanReqRef.current += 1;
+      detailReqRef.current += 1;
     };
   }, []);
 
@@ -247,7 +250,7 @@ export default function App() {
   }
 
   async function saveBmsFile() {
-    if (!selectedSong || !currentChart || savingBms || detailLoading) return;
+    if (!selectedSong || !activeDetail || !currentChart || savingBms || detailLoading) return;
     setSavingBms(true);
     try {
       const safeBase = sanitizeSaveName(`${selectedSong.id}_${currentChart.name}`);
@@ -270,12 +273,13 @@ export default function App() {
   }
 
   async function runExport(ids: string[]) {
-    if (exporting || ids.length === 0) return;
+    if (exporting || exportingRef.current || ids.length === 0) return;
     if (audioFormats.length === 0 && !includeBms && !includeCover && !includeInfo) {
       setActiveTab("export");
       setStatus("추출할 항목을 하나 이상 선택하세요.");
       return;
     }
+    exportingRef.current = true;
     let outDir: string | string[] | null;
     try {
       outDir = await open({
@@ -284,10 +288,14 @@ export default function App() {
         title: `추출할 상위 폴더 선택 (${ids.length}곡)`,
       });
     } catch (e) {
+      exportingRef.current = false;
       setStatus(`출력 폴더 선택 실패: ${String(e)}`);
       return;
     }
-    if (typeof outDir !== "string" || !outDir) return;
+    if (typeof outDir !== "string" || !outDir) {
+      exportingRef.current = false;
+      return;
+    }
 
     setExporting(true);
     setActiveTab("export");
@@ -312,6 +320,7 @@ export default function App() {
     } catch (e) {
       setStatus(`추출 실패: ${String(e)}`);
     } finally {
+      exportingRef.current = false;
       setExporting(false);
     }
   }
