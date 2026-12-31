@@ -30,6 +30,7 @@ type RightTab = "bms" | "raw" | "export";
 type DiffFilter = "ALL" | "EZ" | "NM" | "HD" | "EX";
 
 const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
+const MAX_EXPORT_RESULT_ROWS = 200;
 
 function sanitizeSaveName(raw: string): string {
   let s = raw.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_").trim().replace(/[. ]+$/, "");
@@ -75,6 +76,8 @@ export default function App() {
   const scanReqRef = useRef(0);
   const detailReqRef = useRef(0);
   const exportingRef = useRef(false);
+  const savingRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
   const songListRef = useRef<HTMLDivElement | null>(null);
   const filteredSongsRef = useRef<SongEntry[]>([]);
   const selectedSongIdRef = useRef<string | null>(null);
@@ -121,6 +124,7 @@ export default function App() {
   }, []);
 
   async function scanLibrary(targetPath?: string) {
+    if (exportingRef.current) return;
     const p = targetPath ?? gamePath;
     const reqId = ++scanReqRef.current;
     detailReqRef.current += 1;
@@ -155,6 +159,7 @@ export default function App() {
   }
 
   async function pickGameFolder() {
+    if (exportingRef.current || loading) return;
     try {
       const picked = await open({
         directory: true,
@@ -272,7 +277,11 @@ export default function App() {
       if (next.id !== selectedSongIdRef.current) {
         void selectSong(next.id);
       }
-      requestAnimationFrame(() => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
         const rowEl = songListRef.current?.querySelector<HTMLElement>(
           `[data-song-id="${CSS.escape(next.id)}"]`,
         );
@@ -280,7 +289,13 @@ export default function App() {
       });
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
   }, [selectSong]);
 
   const selectedSong = useMemo(
@@ -296,6 +311,18 @@ export default function App() {
       : null;
   const deferredBmsText = useDeferredValue(currentChart?.bmsText ?? "");
   const deferredRawText = useDeferredValue(currentChart?.rawPreviewText ?? "");
+
+  const batchResultView = useMemo(() => {
+    if (!batchResult) return { rows: [], hidden: 0, total: 0 };
+    const failed = batchResult.results.filter((r) => Boolean(r.error));
+    const ok = batchResult.results.filter((r) => !r.error);
+    const ordered = [...failed, ...ok];
+    return {
+      rows: ordered.slice(0, MAX_EXPORT_RESULT_ROWS),
+      hidden: Math.max(0, ordered.length - MAX_EXPORT_RESULT_ROWS),
+      total: ordered.length,
+    };
+  }, [batchResult]);
 
   const toggleCheck = useCallback((id: string) => {
     setCheckedIds((prev) => {
@@ -337,7 +364,8 @@ export default function App() {
   }
 
   async function saveBmsFile() {
-    if (!selectedSong || !activeDetail || !currentChart || savingBms || detailLoading) return;
+    if (!selectedSong || !activeDetail || !currentChart || savingRef.current || savingBms || detailLoading) return;
+    savingRef.current = true;
     setSavingBms(true);
     try {
       const safeBase = sanitizeSaveName(`${selectedSong.id}_${currentChart.name}`);
@@ -355,12 +383,13 @@ export default function App() {
     } catch (e) {
       setStatus(`BMS 저장 실패: ${String(e)}`);
     } finally {
+      savingRef.current = false;
       setSavingBms(false);
     }
   }
 
   async function runExport(ids: string[]) {
-    if (exporting || exportingRef.current || ids.length === 0) return;
+    if (exporting || exportingRef.current || loading || ids.length === 0) return;
     if (audioFormats.length === 0 && !includeBms && !includeCover && !includeInfo) {
       setActiveTab("export");
       setStatus("추출할 항목을 하나 이상 선택하세요.");
@@ -443,10 +472,10 @@ export default function App() {
             onChange={(e) => setGamePath(e.target.value)}
             placeholder="DEFLATE 게임 폴더 또는 .bundle 경로"
           />
-          <button className="btn" onClick={pickGameFolder} disabled={loading}>
+          <button className="btn" onClick={pickGameFolder} disabled={loading || exporting}>
             <FolderOpen size={14} /> 폴더
           </button>
-          <button className="btn btn-primary" onClick={() => scanLibrary()} disabled={loading}>
+          <button className="btn btn-primary" onClick={() => scanLibrary()} disabled={loading || exporting}>
             <RefreshCw size={14} className={loading ? "spin" : ""} /> 스캔
           </button>
         </div>
@@ -508,7 +537,7 @@ export default function App() {
               </button>
               <button
                 className="btn btn-pink"
-                disabled={checkedIds.size === 0 || exporting}
+                disabled={checkedIds.size === 0 || exporting || loading}
                 onClick={() => runExport(Array.from(checkedIds))}
               >
                 <Download size={13} /> 선택 추출 ({checkedIds.size})
@@ -568,7 +597,7 @@ export default function App() {
             </div>
             <button
               className="btn btn-primary"
-              disabled={!selectedSong || exporting}
+              disabled={!selectedSong || exporting || loading}
               onClick={() => selectedSong && runExport([selectedSong.id])}
             >
               <Download size={14} /> 이 곡 패키지 추출
@@ -604,7 +633,7 @@ export default function App() {
                 <button
                   className="btn btn-primary"
                   onClick={saveBmsFile}
-                  disabled={exporting || savingBms}
+                  disabled={exporting || savingBms || detailLoading}
                 >
                   <Save size={13} /> .bms 저장
                 </button>
@@ -744,7 +773,7 @@ export default function App() {
                 <div style={{ display: "flex", gap: 8 }}>
                   <button
                     className="btn btn-pink"
-                    disabled={checkedIds.size === 0 || exporting}
+                    disabled={checkedIds.size === 0 || exporting || loading}
                     onClick={() => runExport(Array.from(checkedIds))}
                   >
                     {exporting ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
@@ -776,7 +805,7 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {batchResult.results.map((r, idx) => (
+                      {batchResultView.rows.map((r, idx) => (
                         <tr key={`${r.songId}-${idx}`}>
                           <td>
                             {r.songId} - {r.title}
@@ -802,6 +831,11 @@ export default function App() {
                       ))}
                     </tbody>
                   </table>
+                  {batchResultView.hidden > 0 && (
+                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 6 }}>
+                      전체 {batchResultView.total}건 중 {batchResultView.rows.length}건 표시 (실패 항목 우선, 나머지 {batchResultView.hidden}건 생략)
+                    </div>
+                  )}
                 </div>
               )}
             </div>

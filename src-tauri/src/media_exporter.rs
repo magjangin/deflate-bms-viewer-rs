@@ -213,10 +213,14 @@ fn run_command_with_timeout(
         .spawn()
         .map_err(|e| format!("{label} 실행 실패: {e}"))?;
 
-    let stderr_handle = child.stderr.take().map(|err| {
+    let stderr_handle = child.stderr.take().map(|mut err| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = err.take(MAX_FFMPEG_STDERR_BYTES as u64).read_to_end(&mut buf);
+            let _ = err
+                .by_ref()
+                .take(MAX_FFMPEG_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
             buf
         })
     });
