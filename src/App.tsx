@@ -31,6 +31,7 @@ type DiffFilter = "ALL" | "EZ" | "NM" | "HD" | "EX";
 
 const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
 const MAX_EXPORT_RESULT_ROWS = 200;
+const DETAIL_REPEAT_DEBOUNCE_MS = 120;
 
 function sanitizeSaveName(raw: string): string {
   let s = raw.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_").trim().replace(/[. ]+$/, "");
@@ -75,6 +76,7 @@ export default function App() {
   const [status, setStatus] = useState("초기화 중...");
   const scanReqRef = useRef(0);
   const detailReqRef = useRef(0);
+  const detailTimerRef = useRef<number | null>(null);
   const exportingRef = useRef(false);
   const savingRef = useRef(false);
   const scrollRafRef = useRef<number | null>(null);
@@ -120,6 +122,10 @@ export default function App() {
       cancelled = true;
       scanReqRef.current += 1;
       detailReqRef.current += 1;
+      if (detailTimerRef.current !== null) {
+        window.clearTimeout(detailTimerRef.current);
+        detailTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -128,6 +134,10 @@ export default function App() {
     const p = targetPath ?? gamePath;
     const reqId = ++scanReqRef.current;
     detailReqRef.current += 1;
+    if (detailTimerRef.current !== null) {
+      window.clearTimeout(detailTimerRef.current);
+      detailTimerRef.current = null;
+    }
     setLoading(true);
     setDetailLoading(false);
     setStatus("번들 메타데이터 인덱싱 중...");
@@ -175,34 +185,48 @@ export default function App() {
     }
   }
 
-  const selectSong = useCallback(async (songId: string) => {
+  const selectSong = useCallback(async (songId: string, deferLoad = false) => {
     const reqId = ++detailReqRef.current;
+    if (detailTimerRef.current !== null) {
+      window.clearTimeout(detailTimerRef.current);
+      detailTimerRef.current = null;
+    }
     setSelectedSongId(songId);
     setDetail(null);
     setDetailLoading(true);
     setSelectedChartIdx(0);
     setStatus(`곡 ${songId} 차트 및 커버 로드 중...`);
-    try {
-      const res = await invoke<SongDetailResponse>("load_song_detail", { songId });
-      if (reqId !== detailReqRef.current) return;
-      setDetail(res);
-      if (res.chartErrors.length > 0) {
-        setStatus(
-          `곡 ${songId}: ${res.chartErrors.length}개 차트를 읽지 못했습니다: ${res.chartErrors.join(" / ")}`,
-        );
-      } else {
-        setStatus(`곡 ${songId} 로드 완료 (${res.charts.length}개 난이도, ${res.loadMs} ms)`);
+    const runFetch = async () => {
+      try {
+        const res = await invoke<SongDetailResponse>("load_song_detail", { songId });
+        if (reqId !== detailReqRef.current) return;
+        setDetail(res);
+        if (res.chartErrors.length > 0) {
+          setStatus(
+            `곡 ${songId}: ${res.chartErrors.length}개 차트를 읽지 못했습니다: ${res.chartErrors.join(" / ")}`,
+          );
+        } else {
+          setStatus(`곡 ${songId} 로드 완료 (${res.charts.length}개 난이도, ${res.loadMs} ms)`);
+        }
+      } catch (e) {
+        if (reqId === detailReqRef.current) {
+          setDetail(null);
+          setStatus(`곡 로드 실패: ${String(e)}`);
+        }
+      } finally {
+        if (reqId === detailReqRef.current) {
+          setDetailLoading(false);
+        }
       }
-    } catch (e) {
-      if (reqId === detailReqRef.current) {
-        setDetail(null);
-        setStatus(`곡 로드 실패: ${String(e)}`);
-      }
-    } finally {
-      if (reqId === detailReqRef.current) {
-        setDetailLoading(false);
-      }
+    };
+    if (deferLoad) {
+      detailTimerRef.current = window.setTimeout(() => {
+        detailTimerRef.current = null;
+        void runFetch();
+      }, DETAIL_REPEAT_DEBOUNCE_MS);
+      return;
     }
+    await runFetch();
   }, []);
 
   const searchBlobs = useMemo(() => {
@@ -275,7 +299,7 @@ export default function App() {
       if (!next) return;
       e.preventDefault();
       if (next.id !== selectedSongIdRef.current) {
-        void selectSong(next.id);
+        void selectSong(next.id, e.repeat);
       }
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
