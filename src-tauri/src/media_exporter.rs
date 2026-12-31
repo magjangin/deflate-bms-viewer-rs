@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -462,14 +462,26 @@ fn export_single_song(
     }
 }
 
+#[allow(dead_code)]
 pub fn export_batch(
     session: &BundleSession,
     songs: &[SongEntry],
     out_root: &Path,
     options: &ExtractOptions,
 ) -> ExtractBatchResult {
+    export_batch_with_progress(session, songs, out_root, options, |_, _| {})
+}
+
+pub fn export_batch_with_progress(
+    session: &BundleSession,
+    songs: &[SongEntry],
+    out_root: &Path,
+    options: &ExtractOptions,
+    on_progress: impl Fn(usize, usize) + Sync,
+) -> ExtractBatchResult {
     let started = Instant::now();
     let ffmpeg = find_ffmpeg();
+    let total = songs.len();
 
     // 곡 폴더 이름을 한 번의 추출 안에서 대소문자 무시로 중복 제거한다.
     let mut used = HashSet::new();
@@ -487,13 +499,27 @@ pub fn export_batch(
         })
         .collect();
 
-    let results: Vec<SongExportResult> = songs
-        .par_iter()
-        .zip(folder_names.into_par_iter())
-        .map(|(s, folder)| {
-            export_single_song(session, s, out_root, options, ffmpeg.as_deref(), folder)
-        })
-        .collect();
+    let done = AtomicUsize::new(0);
+    let run_items = || {
+        songs
+            .par_iter()
+            .zip(folder_names.into_par_iter())
+            .map(|(s, folder)| {
+                let res =
+                    export_single_song(session, s, out_root, options, ffmpeg.as_deref(), folder);
+                let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
+                on_progress(cur, total);
+                res
+            })
+            .collect::<Vec<SongExportResult>>()
+    };
+
+    // SMR HDD 병렬 쓰기 폭주를 줄이기 위해 추출 전용 풀을 4개 워커로 제한한다.
+    let results: Vec<SongExportResult> = match rayon::ThreadPoolBuilder::new().num_threads(4).build()
+    {
+        Ok(pool) => pool.install(run_items),
+        Err(_) => run_items(),
+    };
 
     let succeeded = results.iter().filter(|r| r.error.is_none()).count();
     let failed = results.len() - succeeded;

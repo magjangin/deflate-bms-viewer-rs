@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   CheckSquare,
@@ -13,6 +14,7 @@ import {
   Save,
   Search,
   Square,
+  X,
 } from "lucide-react";
 import { fullTitle, SongRow } from "./SongRow";
 import type {
@@ -64,6 +66,7 @@ export default function App() {
   const [includeCover, setIncludeCover] = useState(true);
   const [includeInfo, setIncludeInfo] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{ done: number; total: number } | null>(null);
   const [savingBms, setSavingBms] = useState(false);
   const [batchResult, setBatchResult] = useState<ExtractBatchResult | null>(null);
   const [lastExportRoot, setLastExportRoot] = useState<string>("");
@@ -72,6 +75,30 @@ export default function App() {
   const scanReqRef = useRef(0);
   const detailReqRef = useRef(0);
   const exportingRef = useRef(false);
+  const songListRef = useRef<HTMLDivElement | null>(null);
+  const filteredSongsRef = useRef<SongEntry[]>([]);
+  const selectedSongIdRef = useRef<string | null>(null);
+  const deferredSearch = useDeferredValue(search);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    listen<{ done: number; total: number }>("export-progress", (ev) => {
+      if (!active || !exportingRef.current) return;
+      const { done, total } = ev.payload;
+      setExportProgress({ done, total });
+      setStatus(`추출 중... (${done}/${total})`);
+    })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -143,7 +170,7 @@ export default function App() {
     }
   }
 
-  async function selectSong(songId: string) {
+  const selectSong = useCallback(async (songId: string) => {
     const reqId = ++detailReqRef.current;
     setSelectedSongId(songId);
     setDetail(null);
@@ -171,10 +198,33 @@ export default function App() {
         setDetailLoading(false);
       }
     }
-  }
+  }, []);
+
+  const searchBlobs = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of songs) {
+      const blob = [
+        s.id,
+        s.title,
+        s.row.title,
+        s.row.artist ?? "",
+        ...s.charts.map((c) => c.name),
+      ]
+        .join(" ")
+        .normalize("NFC")
+        .toLowerCase();
+      map.set(s.id, blob);
+    }
+    return map;
+  }, [songs]);
 
   const filteredSongs = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const tokens = deferredSearch
+      .normalize("NFC")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
     return songs.filter((s) => {
       if (diffFilter !== "ALL") {
         const hasDiff = s.charts.some((c) => {
@@ -187,16 +237,51 @@ export default function App() {
         });
         if (!hasDiff) return false;
       }
-      if (!q) return true;
-      return (
-        s.id.toLowerCase().includes(q) ||
-        s.title.toLowerCase().includes(q) ||
-        s.row.title.toLowerCase().includes(q) ||
-        s.row.artist?.toLowerCase().includes(q) ||
-        s.charts.some((c) => c.name.toLowerCase().includes(q))
-      );
+      if (tokens.length === 0) return true;
+      const blob = searchBlobs.get(s.id) ?? "";
+      return tokens.every((t) => blob.includes(t));
     });
-  }, [songs, search, diffFilter]);
+  }, [songs, searchBlobs, deferredSearch, diffFilter]);
+
+  filteredSongsRef.current = filteredSongs;
+  selectedSongIdRef.current = selectedSongId;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      const target = e.target as HTMLElement | null;
+      const active = document.activeElement as HTMLElement | null;
+      for (const el of [target, active]) {
+        if (!el) continue;
+        const tag = el.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable) {
+          return;
+        }
+      }
+      const list = filteredSongsRef.current;
+      if (list.length === 0) return;
+      const curIdx = list.findIndex((s) => s.id === selectedSongIdRef.current);
+      const nextIdx =
+        e.key === "ArrowDown"
+          ? curIdx === -1 ? 0 : Math.min(curIdx + 1, list.length - 1)
+          : curIdx === -1 ? 0 : Math.max(curIdx - 1, 0);
+      const next = list[nextIdx];
+      if (!next) return;
+      e.preventDefault();
+      if (next.id !== selectedSongIdRef.current) {
+        void selectSong(next.id);
+      }
+      requestAnimationFrame(() => {
+        const rowEl = songListRef.current?.querySelector<HTMLElement>(
+          `[data-song-id="${CSS.escape(next.id)}"]`,
+        );
+        rowEl?.scrollIntoView({ block: "nearest" });
+      });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectSong]);
 
   const selectedSong = useMemo(
     () => songs.find((s) => s.id === selectedSongId) ?? null,
@@ -209,15 +294,17 @@ export default function App() {
     activeDetail && activeDetail.charts.length > 0
       ? activeDetail.charts[Math.min(selectedChartIdx, activeDetail.charts.length - 1)]
       : null;
+  const deferredBmsText = useDeferredValue(currentChart?.bmsText ?? "");
+  const deferredRawText = useDeferredValue(currentChart?.rawPreviewText ?? "");
 
-  function toggleCheck(id: string) {
+  const toggleCheck = useCallback((id: string) => {
     setCheckedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  }
+  }, []);
 
   function toggleAllFiltered() {
     const allChecked =
@@ -298,9 +385,10 @@ export default function App() {
     }
 
     setExporting(true);
+    setExportProgress({ done: 0, total: ids.length });
     setActiveTab("export");
     setLastExportRoot(outDir);
-    setStatus(`${ids.length}곡 병렬 추출 중...`);
+    setStatus(`${ids.length}곡 병렬 추출 중... (0/${ids.length})`);
     try {
       const options: ExtractOptions = {
         formats: audioFormats,
@@ -322,6 +410,7 @@ export default function App() {
     } finally {
       exportingRef.current = false;
       setExporting(false);
+      setExportProgress(null);
     }
   }
 
@@ -371,8 +460,33 @@ export default function App() {
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && search) {
+                    e.preventDefault();
+                    setSearch("");
+                  }
+                }}
                 placeholder="제목, 아티스트, ID, 차트명 검색..."
               />
+              {search && (
+                <button
+                  type="button"
+                  aria-label="검색어 지우기"
+                  title="검색어 지우기 (Esc)"
+                  onClick={() => setSearch("")}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    background: "transparent",
+                    border: "none",
+                    color: "#8b9bb4",
+                    cursor: "pointer",
+                    padding: 2,
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              )}
             </div>
 
             <div className="cat-pills">
@@ -402,7 +516,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="song-list" role="listbox" aria-label="곡 목록">
+          <div className="song-list" role="listbox" aria-label="곡 목록" ref={songListRef}>
             {filteredSongs.map((s) => (
               <SongRow
                 key={s.id}
@@ -410,8 +524,8 @@ export default function App() {
                 row={s.row}
                 selected={selectedSongId === s.id}
                 checked={checkedIds.has(s.id)}
-                onSelect={() => selectSong(s.id)}
-                onCheck={() => toggleCheck(s.id)}
+                onSelectId={selectSong}
+                onCheckId={toggleCheck}
               />
             ))}
             {filteredSongs.length === 0 && (
@@ -545,7 +659,7 @@ export default function App() {
                   {currentChart.bmsWarnings.length > 0 && (
                     <div className="notice-box">{currentChart.bmsWarnings.join("\n")}</div>
                   )}
-                  <pre className="bms-viewer">{currentChart.bmsText}</pre>
+                  <pre className="bms-viewer">{deferredBmsText}</pre>
                 </>
               ) : (
                 <div className="empty-state">좌측 목록에서 곡을 선택하면 BMS가 표시됩니다.</div>
@@ -568,7 +682,7 @@ export default function App() {
                     </div>
                   )}
                   {currentChart ? (
-                    <pre className="bms-viewer">{currentChart.rawPreviewText}</pre>
+                    <pre className="bms-viewer">{deferredRawText}</pre>
                   ) : (
                     <div className="empty-state">표시할 차트 정보가 없습니다.</div>
                   )}
@@ -634,7 +748,9 @@ export default function App() {
                     onClick={() => runExport(Array.from(checkedIds))}
                   >
                     {exporting ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
-                    체크된 {checkedIds.size}곡 일괄 추출
+                    {exporting && exportProgress
+                      ? `추출 중... (${exportProgress.done}/${exportProgress.total})`
+                      : `체크된 ${checkedIds.size}곡 일괄 추출`}
                   </button>
                   {lastExportRoot && (
                     <button className="btn" onClick={() => openInExplorer(lastExportRoot)}>

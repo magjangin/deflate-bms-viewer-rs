@@ -80,3 +80,8 @@ npx tauri build --no-bundle
 - 자켓을 읽지 못하면 ♪ 칸으로 두고 목록·변환·추출은 그대로 돌아간다.
 - 확인: 단위 시험 44개. 실제 게임 자료로 모든 곡의 제목·아티스트·자켓을 읽어 닷넷판과 대조했고, 앱을 띄워 목록·선택·체크·중간으로 바로 내리기를 확인했다.
   - 모든 곡 표로 뽑기: `$env:JACKET_ROWS="C:\경로\rows.tsv"; cargo test --release --lib -- --nocapture`
+
+## UI/UX · 비동기 IPC · 일괄 추출 최적화 (2026-12-31)
+- **프론트엔드 반응성 (`src/App.tsx`):** `SongRow`에 `useCallback` 안정 참조 핸들러(`onSelectId`/`onCheckId`)를 연결해 체크/선택 시 변경된 줄만 리렌더. `searchBlobs`와 검색 토큰에 `.normalize("NFC").toLowerCase()` + `useDeferredValue`를 적용하고 검색어 `Escape`/지우기 버튼, 대용량 BMS/원본 `<pre>`의 `useDeferredValue`, 좌측 곡 목록 `ArrowUp`/`ArrowDown` 탐색(`scrollIntoView({ block: "nearest" })`)을 추가.
+- **비동기 IPC & 일괄 추출 (`src-tauri/src/lib.rs`, `media_exporter.rs`):** `get_default_paths`, `save_text_file`, `open_folder`에 `#[tauri::command(async)]`를 적용해 창 스레드 블로킹을 제거. 모든 콘솔 서브프로세스(`ffmpeg`)의 `CREATE_NO_WINDOW`(`0x08000000`) 적용 재확인. 일괄 추출을 `rayon::ThreadPoolBuilder::new().num_threads(4)`로 제한하고 `export-progress` 이벤트(80ms 쓰로틀 + 완료 즉시 전송)로 진행 상태(`완료/전체`)를 UI에 표시.
+
