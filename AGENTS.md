@@ -51,6 +51,7 @@ npx tauri build --no-bundle
 곡 대부분(355채보 중 346개)은 `mTempoSections`가 만들다 만 기본값(한 박 22050샘플)이라 진짜 BPM은 `beat` 트랙에만 있다. 구현은 `src-tauri/src/beat_line_tempo.rs`.
 
 - BPM은 줄 하나의 간격이 아니라 **구간 전체의 평균 간격**으로 구하고 정수·.5에 맞춘다. 줄 위치가 정수 샘플(일부 곡은 1ms)로 잘려 있어 간격 하나로 재면 220이 219.99로 나와 뒤로 갈수록 노트가 격자에서 벗어난다.
+- 닷넷판과 Rust판은 **아주 가까운 두 노트(1/768마디 안)** 를 놓는 방식이 다르다. 닷넷판은 같은 채널의 옆 칸으로 밀고, Rust판은 2P 예비 채널로 넘겨 위치를 지킨다. 설치된 355개 차트 중 `038_hd`·`048_nm` 두 개만 이 때문에 출력이 다르고 나머지는 같다.
 - 마디 선은 첫 가로줄에 맞춘다. 다만 **0마디는 음원 시작에 그대로 두고** 첫머리의 BPM만 조절한다. DEFLATE 모드의 BMS 파서는 `#BMSEDITER_OFFSET`을 읽지 않으므로, 오프셋으로 풀면 모드에서 노래와 어긋난다. 그래서 `#BPM`(대표 BPM)과 0마디의 08 채널 BPM이 다를 수 있다.
 - 줄이 하나 빠졌거나(간격 두 배) 1~2ms 흔들린 것은 템포 변화가 아니다. 진짜로 템포가 변하는 곡은 004·088·118뿐이다.
 - 48kHz 곡(028·075·078)의 기본값은 130.612 BPM으로 보인다. BPM이 아니라 한 박 22050샘플로 판정해야 한다.
@@ -74,6 +75,8 @@ npx tauri build --no-bundle
 - `_track` 번들(약 895 MiB)은 압축하지 않은 조각 하나로 되어 있다. 조각을 통째로 읽지 않고 쓸 만큼만 읽는다(`asset_file.rs`의 `Source::read`).
 - 화면에 보이는 제목·아티스트는 목록과 상세 제목에만 쓴다. BMS의 `#TITLE`과 추출 폴더 이름은 전과 같다.
 - `src-tauri/src/jackets/`, `src/SongRow.tsx`, `src/song-row.css`는 `-rs` 뷰어 8곳이 함께 쓰는 같은 파일이다. **한 곳만 고치지 말 것.** 게임마다 다른 것은 자켓 위치(`JacketRef`)와 제목(`ListRow`)을 정하는 부분뿐이다.
+- `src-tauri/src/texture_png.rs`(Unity 텍스처 → PNG)도 `-rs` 뷰어 일곱 곳(UNBEATABLE 제외)이 같은 파일을 쓴다. 텍스처 형식을 더하거나 고치면 일곱 곳에 함께 넣는다.
+- `src-tauri/src/ffmpeg_runner.rs`(FFmpeg 찾기·변환·시간 제한)는 deflate·grc·muse-dash·stargazer·startrail·unbeatable 여섯 곳이 같은 파일을 쓴다. 시간을 넘겨 FFmpeg를 끈 뒤 stderr 스레드를 `join`하지 않는다. 껍데기 exe가 띄운 자식이 파이프를 쥐고 있으면 `join`이 끝나지 않아 시간 제한이 듣지 않는다(2026-12-31에 실제로 그랬다).
 - 읽는 방식: 줄은 가상 목록이 아니라 `<img loading="lazy">`로 그린다. 보이는 줄의 그림을 `http://jacket.localhost/<곡 ID>`로 요청하면 `jackets::serve`가 작업자 2개로 읽는다. 방금 보인 것이 먼저고, 한 파일은 한 작업자만 연다. 번들은 풀지 않고 필요한 조각만 읽는다.
 - 줄인 그림(짧은 변 112px PNG)은 `%LOCALAPPDATA%\hwa-bms-viewer-rs\jackets\deflate`에 남아 다음 실행 때 바로 나온다. 게임 파일의 크기나 수정 시각이 바뀌면 새로 읽고, 4000장을 넘으면 오래된 것부터 지운다. 폴더를 통째로 지워도 된다.
 - 화면 배치: `.workspace`의 오른쪽 칸은 `minmax(0, 1fr)`이다. `1fr`로 두면 긴 BMS 줄이 칸을 창보다 넓게 밀어내 추출·복사·저장 버튼이 잘린다(DEFLATE에서 실제로 잘려 있었다).
