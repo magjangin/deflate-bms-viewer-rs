@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -10,6 +9,7 @@ use rayon::prelude::*;
 use crate::beat_line_tempo;
 use crate::jackets::{self, ListRow};
 use crate::models::{BpmEvent, ChartSlot, ParsedChart, ParsedNote, SongEntry};
+use crate::texture_png;
 use crate::titles;
 use crate::unity_bundle::{
     AssetValue, SerializedFileIndex, UnityBundle, CLASS_ASSET_BUNDLE, CLASS_SPRITE, CLASS_TEXTURE2D,
@@ -428,110 +428,44 @@ fn clamp_i32(v: i64) -> i32 {
     v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
+/// 역직렬화한 KoreographyTrack 하나. 레인 이름은 분리 트랙으로 찾았을 때만 안다.
+struct LoadedTrack {
+    hint_lane: Option<String>,
+    path_id: i64,
+    object: Option<AssetValue>,
+}
+
+impl LoadedTrack {
+    fn event_id(&self) -> &str {
+        self.object
+            .as_ref()
+            .and_then(|o| o.get("mEventID"))
+            .and_then(AssetValue::as_str)
+            .unwrap_or("")
+    }
+}
+
+/// Koreography 최상위 에셋에서 읽은 것.
+struct Koreography {
+    sample_rate: i32,
+    bpm_events: Vec<BpmEvent>,
+    track_path_ids: Vec<i64>,
+}
+
 pub fn load_chart(
     session: &BundleSession,
     song: &SongEntry,
     slot: &ChartSlot,
 ) -> Result<ParsedChart, String> {
-    let mut sample_rate: i32 = 44100;
-    let mut bpm_events: Vec<BpmEvent> = Vec::new();
-    let mut track_path_ids: Vec<(Option<String>, i64)> = Vec::new();
-    let mut raw_sb = String::with_capacity(1024);
+    let mut preview = String::with_capacity(1024);
+    let _ = writeln!(preview, "Song: {} - {}", song.id, song.title);
+    let _ = writeln!(preview, "Chart: {} ({})", slot.name, slot.difficulty);
 
-    let _ = writeln!(raw_sb, "Song: {} - {}", song.id, song.title);
-    let _ = writeln!(raw_sb, "Chart: {} ({})", slot.name, slot.difficulty);
-
-    // 1. Koreography 최상위 에셋 읽기
-    if slot.koreo_path_id != 0 {
-        if let Some(kbf) = session.read_object_by_id(slot.koreo_path_id) {
-            if let Some(sr) = kbf.get("mSampleRate").and_then(AssetValue::as_i64) {
-                if sr > 0 && sr <= i32::MAX as i64 {
-                    sample_rate = sr as i32;
-                }
-            }
-            let _ = writeln!(raw_sb, "SampleRate: {sample_rate}");
-
-            // mTempoSections
-            if let Some(tempo_arr) = kbf
-                .get("mTempoSections")
-                .and_then(|v| v.get("Array"))
-                .and_then(AssetValue::as_array)
-            {
-                let mut raw_sections: Vec<(i32, f64, i32)> = Vec::new();
-                for ts in tempo_arr {
-                    let start_sample = clamp_i32(
-                        ts.get("startSample")
-                            .and_then(AssetValue::as_i64)
-                            .unwrap_or(0),
-                    );
-                    let spb = ts
-                        .get("samplesPerBeat")
-                        .and_then(AssetValue::as_f64)
-                        .unwrap_or(0.0);
-                    let bpm_measure = clamp_i32(
-                        ts.get("beatsPerMeasure")
-                            .and_then(AssetValue::as_i64)
-                            .unwrap_or(4),
-                    );
-                    if spb.is_finite() && spb > 0.0 {
-                        let bpm = 60.0 * (sample_rate as f64) / spb;
-                        if bpm.is_finite() && bpm > 0.0 {
-                            raw_sections.push((start_sample, spb, bpm_measure));
-                        }
-                    }
-                }
-                raw_sections.sort_by_key(|x| x.0);
-
-                let mut cum_measure = 0.0f64;
-                for (i, &(start_sample, spb, _)) in raw_sections.iter().enumerate() {
-                    if i > 0 {
-                        let prev = raw_sections[i - 1];
-                        let delta_samples = (start_sample as i64 - prev.0 as i64) as f64;
-                        cum_measure += delta_samples / (prev.1 * 4.0);
-                    }
-                    let bpm = 60.0 * (sample_rate as f64) / spb;
-                    let time_sec = (start_sample as f64) / (sample_rate as f64);
-                    bpm_events.push(BpmEvent {
-                        time_sec,
-                        measure_beat: cum_measure,
-                        bpm,
-                        start_sample,
-                        samples_per_beat: spb,
-                    });
-                    let _ = writeln!(
-                        raw_sb,
-                        "TempoSection[{i}]: sample={start_sample}, spb={spb:.3}, bpm={bpm:.3}, measure={cum_measure:.3}"
-                    );
-                }
-            }
-
-            // mTracks
-            if let Some(tracks_arr) = kbf
-                .get("mTracks")
-                .and_then(|v| v.get("Array"))
-                .and_then(AssetValue::as_array)
-            {
-                for ptr in tracks_arr {
-                    let pid = ptr.get("m_PathID").and_then(AssetValue::as_i64).unwrap_or(0);
-                    if pid != 0 {
-                        track_path_ids.push((None, pid));
-                    }
-                }
-            }
-        } else if slot.split_track_path_ids.is_empty() {
-            return Err(format!(
-                "Koreography 에셋(PathID={})을 읽지 못했습니다.",
-                slot.koreo_path_id
-            ));
-        } else {
-            let _ = writeln!(
-                raw_sb,
-                "Warning: Koreography asset could not be read (PathID={}), using split tracks",
-                slot.koreo_path_id
-            );
-        }
-    }
-
+    let Koreography {
+        sample_rate,
+        mut bpm_events,
+        track_path_ids,
+    } = read_koreography(session, slot, &mut preview)?;
     if bpm_events.is_empty() {
         bpm_events.push(BpmEvent {
             time_sec: 0.0,
@@ -542,158 +476,285 @@ pub fn load_chart(
         });
     }
 
-    if track_path_ids.is_empty() {
-        for (lane, &pid) in &slot.split_track_path_ids {
-            track_path_ids.push((Some(lane.clone()), pid));
-        }
-    }
-
     // 각 KoreographyTrack을 한 번만 역직렬화해 BPM 추정과 노트 추출에서 재사용한다.
-    let mut loaded_tracks: Vec<(Option<String>, i64, Option<AssetValue>)> =
-        Vec::with_capacity(track_path_ids.len());
-    for (hint_lane, pid) in track_path_ids {
-        let obj = session.read_object_by_id(pid);
-        loaded_tracks.push((hint_lane, pid, obj));
-    }
+    let tracks = load_tracks(session, slot, &track_path_ids);
 
-    // 1-b. mTempoSections가 기본값(한 박 22050샘플, 44.1kHz에서 120 BPM)인 경우 beat 트랙에서 실제 BPM 복원
     let mut main_bpm = bpm_events[0].bpm;
-    if bpm_events.len() == 1
-        && ((main_bpm - 120.0).abs() < 0.01
-            || (bpm_events[0].samples_per_beat - 22050.0).abs() < 0.01)
-    {
-        let split_beat_pid = slot
-            .split_track_path_ids
-            .get("beat")
-            .copied()
-            .filter(|&id| id != 0);
-        let loaded_beat_obj = split_beat_pid
-            .and_then(|id| loaded_tracks.iter().find(|(_, pid, _)| *pid == id))
-            .and_then(|(_, _, obj)| obj.as_ref());
-        let owned_beat_obj = split_beat_pid
-            .filter(|&id| loaded_tracks.iter().all(|(_, pid, _)| *pid != id))
-            .and_then(|id| session.read_object_by_id(id));
-        let mut beat_obj: Option<&AssetValue> = loaded_beat_obj.or(owned_beat_obj.as_ref());
-        if beat_obj.is_none() {
-            for (_, _, obj) in &loaded_tracks {
-                if let Some(tbf) = obj.as_ref() {
-                    if let Some(eid) = tbf.get("mEventID").and_then(AssetValue::as_str) {
-                        if eid.eq_ignore_ascii_case("beat") {
-                            beat_obj = Some(tbf);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(bbf) = beat_obj {
-            if let Some(beat_arr) = bbf
-                .get("mEventList")
-                .and_then(|v| v.get("Array"))
-                .and_then(AssetValue::as_array)
-            {
-                let lines: Vec<i32> = beat_arr
-                    .iter()
-                    .filter_map(|e| e.get("mStartSample").and_then(AssetValue::as_i64))
-                    .map(clamp_i32)
-                    .collect();
-                if let Some((bpm, events)) = beat_line_tempo::infer(&lines, sample_rate) {
-                    main_bpm = bpm;
-                    bpm_events = events;
-                    let _ = writeln!(
-                        raw_sb,
-                        "Inferred BPM from beat track: {main_bpm:.3} ({} sections)",
-                        bpm_events.len()
-                    );
-                }
-            }
+    if is_default_tempo(&bpm_events) {
+        if let Some((bpm, events)) = infer_tempo(session, slot, &tracks, sample_rate) {
+            main_bpm = bpm;
+            bpm_events = events;
+            let _ = writeln!(
+                preview,
+                "Inferred BPM from beat track: {main_bpm:.3} ({} sections)",
+                bpm_events.len()
+            );
         }
     }
 
-    let sample_to_measure_beat = |sample: i32| -> f64 {
-        let mut active = &bpm_events[0];
-        for ev in bpm_events.iter().skip(1) {
-            if ev.start_sample <= sample {
-                active = ev;
-            } else {
-                break;
-            }
+    let (notes, lane_names) = read_notes(&tracks, sample_rate, &bpm_events, &mut preview);
+    let duration_sec = notes
+        .iter()
+        .map(|n| n.time_sec.max(n.end_time_sec))
+        .fold(0.0f64, f64::max);
+    let tap_count = notes.iter().filter(|n| !n.is_hold()).count();
+    let hold_count = notes.len() - tap_count;
+    let _ = writeln!(
+        preview,
+        "Total Notes: {} (Tap={tap_count}, Hold={hold_count}), Duration={duration_sec:.1}s",
+        notes.len()
+    );
+
+    Ok(ParsedChart {
+        song_id: song.id.clone(),
+        chart_name: slot.name.clone(),
+        sample_rate,
+        initial_bpm: main_bpm,
+        duration_sec,
+        lane_names,
+        notes,
+        bpm_events,
+        raw_preview_text: preview,
+    })
+}
+
+fn array_of<'a>(object: &'a AssetValue, field: &str) -> Option<&'a [AssetValue]> {
+    object
+        .get(field)
+        .and_then(|v| v.get("Array"))
+        .and_then(AssetValue::as_array)
+}
+
+fn read_koreography(
+    session: &BundleSession,
+    slot: &ChartSlot,
+    preview: &mut String,
+) -> Result<Koreography, String> {
+    let mut koreo = Koreography {
+        sample_rate: 44100,
+        bpm_events: Vec::new(),
+        track_path_ids: Vec::new(),
+    };
+    if slot.koreo_path_id == 0 {
+        return Ok(koreo);
+    }
+
+    let Some(object) = session.read_object_by_id(slot.koreo_path_id) else {
+        if slot.split_track_path_ids.is_empty() {
+            return Err(format!(
+                "Koreography 에셋(PathID={})을 읽지 못했습니다.",
+                slot.koreo_path_id
+            ));
         }
-        let delta_samples = (sample as i64 - active.start_sample as i64) as f64;
-        active.measure_beat + delta_samples / (active.samples_per_beat * 4.0)
+        let _ = writeln!(
+            preview,
+            "Warning: Koreography asset could not be read (PathID={}), using split tracks",
+            slot.koreo_path_id
+        );
+        return Ok(koreo);
     };
 
-    // 2. 각 KoreographyTrack 읽기
+    if let Some(rate) = object
+        .get("mSampleRate")
+        .and_then(AssetValue::as_i64)
+        .and_then(|rate| i32::try_from(rate).ok())
+        .filter(|&rate| rate > 0)
+    {
+        koreo.sample_rate = rate;
+    }
+    let _ = writeln!(preview, "SampleRate: {}", koreo.sample_rate);
+
+    if let Some(sections) = array_of(&object, "mTempoSections") {
+        koreo.bpm_events = read_tempo_sections(sections, koreo.sample_rate, preview);
+    }
+    if let Some(tracks) = array_of(&object, "mTracks") {
+        koreo.track_path_ids = tracks
+            .iter()
+            .filter_map(|ptr| ptr.get("m_PathID").and_then(AssetValue::as_i64))
+            .filter(|&id| id != 0)
+            .collect();
+    }
+    Ok(koreo)
+}
+
+fn read_tempo_sections(
+    sections: &[AssetValue],
+    sample_rate: i32,
+    preview: &mut String,
+) -> Vec<BpmEvent> {
+    let bpm_of = |samples_per_beat: f64| 60.0 * (sample_rate as f64) / samples_per_beat;
+    let mut starts: Vec<(i32, f64)> = sections
+        .iter()
+        .map(|section| {
+            let start = section
+                .get("startSample")
+                .and_then(AssetValue::as_i64)
+                .unwrap_or(0);
+            let samples_per_beat = section
+                .get("samplesPerBeat")
+                .and_then(AssetValue::as_f64)
+                .unwrap_or(0.0);
+            (clamp_i32(start), samples_per_beat)
+        })
+        .filter(|&(_, spb)| {
+            let bpm = bpm_of(spb);
+            spb.is_finite() && spb > 0.0 && bpm.is_finite() && bpm > 0.0
+        })
+        .collect();
+    starts.sort_by_key(|&(start, _)| start);
+
+    let mut events: Vec<BpmEvent> = Vec::with_capacity(starts.len());
+    let mut measure = 0.0f64;
+    for (i, &(start_sample, samples_per_beat)) in starts.iter().enumerate() {
+        if let Some(prev) = events.last() {
+            let delta_samples = (start_sample as i64 - prev.start_sample as i64) as f64;
+            measure += delta_samples / (prev.samples_per_beat * 4.0);
+        }
+        let bpm = bpm_of(samples_per_beat);
+        events.push(BpmEvent {
+            time_sec: (start_sample as f64) / (sample_rate as f64),
+            measure_beat: measure,
+            bpm,
+            start_sample,
+            samples_per_beat,
+        });
+        let _ = writeln!(
+            preview,
+            "TempoSection[{i}]: sample={start_sample}, spb={samples_per_beat:.3}, bpm={bpm:.3}, measure={measure:.3}"
+        );
+    }
+    events
+}
+
+/// Koreography가 가리키는 트랙을 읽는다. 하나도 없으면 레인별로 나뉜 트랙을 쓴다.
+fn load_tracks(
+    session: &BundleSession,
+    slot: &ChartSlot,
+    track_path_ids: &[i64],
+) -> Vec<LoadedTrack> {
+    let load = |hint_lane: Option<String>, path_id: i64| LoadedTrack {
+        hint_lane,
+        path_id,
+        object: session.read_object_by_id(path_id),
+    };
+    if track_path_ids.is_empty() {
+        slot.split_track_path_ids
+            .iter()
+            .map(|(lane, &id)| load(Some(lane.clone()), id))
+            .collect()
+    } else {
+        track_path_ids.iter().map(|&id| load(None, id)).collect()
+    }
+}
+
+/// mTempoSections가 기본값(한 박 22050샘플, 44.1kHz에서 120 BPM) 하나뿐인지.
+fn is_default_tempo(bpm_events: &[BpmEvent]) -> bool {
+    let [only] = bpm_events else {
+        return false;
+    };
+    (only.bpm - 120.0).abs() < 0.01 || (only.samples_per_beat - 22050.0).abs() < 0.01
+}
+
+/// beat 트랙의 박자선에서 실제 BPM을 되살린다.
+fn infer_tempo(
+    session: &BundleSession,
+    slot: &ChartSlot,
+    tracks: &[LoadedTrack],
+    sample_rate: i32,
+) -> Option<(f64, Vec<BpmEvent>)> {
+    let split_id = slot
+        .split_track_path_ids
+        .get("beat")
+        .copied()
+        .filter(|&id| id != 0);
+    let owned = split_id
+        .filter(|&id| tracks.iter().all(|t| t.path_id != id))
+        .and_then(|id| session.read_object_by_id(id));
+    let beat = split_id
+        .and_then(|id| tracks.iter().find(|t| t.path_id == id))
+        .and_then(|t| t.object.as_ref())
+        .or(owned.as_ref())
+        .or_else(|| {
+            tracks
+                .iter()
+                .find(|t| t.event_id().eq_ignore_ascii_case("beat"))
+                .and_then(|t| t.object.as_ref())
+        })?;
+
+    let lines: Vec<i32> = array_of(beat, "mEventList")?
+        .iter()
+        .filter_map(|e| e.get("mStartSample").and_then(AssetValue::as_i64))
+        .map(clamp_i32)
+        .collect();
+    beat_line_tempo::infer(&lines, sample_rate)
+}
+
+fn measure_beat_of(bpm_events: &[BpmEvent], sample: i32) -> f64 {
+    let active = bpm_events
+        .iter()
+        .skip(1)
+        .take_while(|e| e.start_sample <= sample)
+        .last()
+        .unwrap_or(&bpm_events[0]);
+    let delta_samples = (sample as i64 - active.start_sample as i64) as f64;
+    active.measure_beat + delta_samples / (active.samples_per_beat * 4.0)
+}
+
+/// 아는 레인의 트랙에서 노트를 모아 (노트, 쓰인 레인 이름)을 돌려준다.
+fn read_notes(
+    tracks: &[LoadedTrack],
+    sample_rate: i32,
+    bpm_events: &[BpmEvent],
+    preview: &mut String,
+) -> (Vec<ParsedNote>, Vec<String>) {
     let mut notes: Vec<ParsedNote> = Vec::new();
     let mut used_lanes: BTreeSet<String> = BTreeSet::new();
 
-    for (hint_lane, pid, obj) in &loaded_tracks {
-        let Some(tbf) = obj.as_ref() else {
-            let _ = writeln!(raw_sb, "Warning: Track could not be read (PathID={pid})");
+    for track in tracks {
+        let Some(object) = track.object.as_ref() else {
+            let _ = writeln!(
+                preview,
+                "Warning: Track could not be read (PathID={})",
+                track.path_id
+            );
             continue;
         };
-        let raw_event_id = tbf
-            .get("mEventID")
-            .and_then(AssetValue::as_str)
-            .unwrap_or("")
-            .trim();
-        let event_id = if raw_event_id.is_empty() {
-            hint_lane.as_deref().unwrap_or("")
-        } else {
-            raw_event_id
+        let lane = match track.event_id().trim() {
+            "" => track.hint_lane.as_deref().unwrap_or(""),
+            id => id,
         };
-
-        let ev_arr = tbf
-            .get("mEventList")
-            .and_then(|v| v.get("Array"))
-            .and_then(AssetValue::as_array);
-        let ev_count = ev_arr.map(|a| a.len()).unwrap_or(0);
-        let _ = writeln!(raw_sb, "Track '{event_id}' (PathID={pid}): {ev_count} events");
-
-        if event_id.eq_ignore_ascii_case("beat") {
-            continue;
-        }
-        let is_known = KNOWN_LANES
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(event_id));
-        if !is_known {
+        let events = array_of(object, "mEventList").unwrap_or_default();
+        let _ = writeln!(
+            preview,
+            "Track '{lane}' (PathID={}): {} events",
+            track.path_id,
+            events.len()
+        );
+        // beat 트랙과 판정에 쓰지 않는 트랙은 KNOWN_LANES에 없다
+        if !KNOWN_LANES.iter().any(|k| k.eq_ignore_ascii_case(lane)) {
             continue;
         }
 
-        used_lanes.insert(event_id.to_string());
-        let Some(events) = ev_arr else {
-            continue;
-        };
-
-        for ev in events {
-            let start_sample = clamp_i32(
-                ev.get("mStartSample")
-                    .and_then(AssetValue::as_i64)
-                    .unwrap_or(0),
-            );
-            let mut end_sample = clamp_i32(
-                ev.get("mEndSample")
-                    .and_then(AssetValue::as_i64)
-                    .unwrap_or(start_sample as i64),
-            );
-            if end_sample < start_sample {
-                end_sample = start_sample;
-            }
-
-            let start_sec = (start_sample as f64) / (sample_rate as f64);
-            let end_sec = (end_sample as f64) / (sample_rate as f64);
-            let start_beat = sample_to_measure_beat(start_sample);
-            let end_beat = sample_to_measure_beat(end_sample);
-
+        used_lanes.insert(lane.to_string());
+        for event in events {
+            let start = event
+                .get("mStartSample")
+                .and_then(AssetValue::as_i64)
+                .unwrap_or(0);
+            let start_sample = clamp_i32(start);
+            let end_sample = event
+                .get("mEndSample")
+                .and_then(AssetValue::as_i64)
+                .map_or(start_sample, clamp_i32)
+                .max(start_sample);
             notes.push(ParsedNote {
-                time_sec: start_sec,
-                end_time_sec: end_sec,
-                measure_beat: start_beat,
-                end_measure_beat: end_beat,
+                time_sec: (start_sample as f64) / (sample_rate as f64),
+                end_time_sec: (end_sample as f64) / (sample_rate as f64),
+                measure_beat: measure_beat_of(bpm_events, start_sample),
+                end_measure_beat: measure_beat_of(bpm_events, end_sample),
                 start_sample,
                 end_sample,
-                lane_name: event_id.to_string(),
+                lane_name: lane.to_string(),
             });
         }
     }
@@ -705,30 +766,7 @@ pub fn load_chart(
                 .cmp(&b.lane_name.to_ascii_lowercase())
         })
     });
-
-    let duration_sec = notes
-        .iter()
-        .map(|n| n.time_sec.max(n.end_time_sec))
-        .fold(0.0f64, f64::max);
-    let tap_count = notes.iter().filter(|n| !n.is_hold()).count();
-    let hold_count = notes.len() - tap_count;
-    let _ = writeln!(
-        raw_sb,
-        "Total Notes: {} (Tap={tap_count}, Hold={hold_count}), Duration={duration_sec:.1}s",
-        notes.len()
-    );
-
-    Ok(ParsedChart {
-        song_id: song.id.clone(),
-        chart_name: slot.name.clone(),
-        sample_rate,
-        initial_bpm: main_bpm,
-        duration_sec,
-        lane_names: used_lanes.into_iter().collect(),
-        notes,
-        bpm_events,
-        raw_preview_text: raw_sb,
-    })
+    (notes, used_lanes.into_iter().collect())
 }
 
 /// Texture2D(또는 Sprite → Texture2D)에서 상하 반전 RGBA → PNG 바이트 추출.
@@ -788,8 +826,7 @@ pub fn extract_cover_png(session: &BundleSession, song: &SongEntry) -> Option<Ve
         return None;
     }
 
-    let rgba = decode_unity_texture(&img_bytes, width, height, fmt)?;
-    encode_flipped_png(&rgba, width as u32, height as u32)
+    texture_png::encode(&img_bytes, width, height, fmt)
 }
 
 pub fn cover_to_data_url(png_bytes: &[u8]) -> String {
@@ -818,173 +855,6 @@ pub fn extract_audio_fsb(session: &BundleSession, song: &SongEntry) -> Option<Ve
         .and_then(AssetValue::as_bytes)
         .filter(|b| !b.is_empty())
         .map(|b| b.to_vec())
-}
-
-fn u32_bgra_to_rgba(pixels: &[u32]) -> Option<Vec<u8>> {
-    let byte_len = pixels.len().checked_mul(4)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(byte_len).ok()?;
-    for &p in pixels {
-        let b = (p & 0xFF) as u8;
-        let g = ((p >> 8) & 0xFF) as u8;
-        let r = ((p >> 16) & 0xFF) as u8;
-        let a = ((p >> 24) & 0xFF) as u8;
-        out.extend_from_slice(&[r, g, b, a]);
-    }
-    Some(out)
-}
-
-fn alloc_u32_buf(count: usize) -> Option<Vec<u32>> {
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(count).ok()?;
-    buf.resize(count, 0);
-    Some(buf)
-}
-
-const MAX_TEXTURE_PIXELS: usize = 64_000_000;
-
-fn block_encoded_len(w: usize, h: usize, bytes_per_block: usize) -> Option<usize> {
-    let bw = w.div_ceil(4);
-    let bh = h.div_ceil(4);
-    bw.checked_mul(bh)?.checked_mul(bytes_per_block)
-}
-
-fn decode_unity_texture(data: &[u8], w: usize, h: usize, fmt: i32) -> Option<Vec<u8>> {
-    let count = w.checked_mul(h)?;
-    if count == 0 || count > MAX_TEXTURE_PIXELS {
-        return None;
-    }
-    match fmt {
-        // RGB24
-        3 => {
-            let src_len = count.checked_mul(3)?;
-            let dst_len = count.checked_mul(4)?;
-            if data.len() < src_len {
-                return None;
-            }
-            let mut out = Vec::new();
-            out.try_reserve_exact(dst_len).ok()?;
-            for chunk in data[..src_len].as_chunks::<3>().0 {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-            }
-            Some(out)
-        }
-        // RGBA32
-        4 => {
-            let len = count.checked_mul(4)?;
-            if data.len() < len {
-                return None;
-            }
-            let mut out = Vec::new();
-            out.try_reserve_exact(len).ok()?;
-            out.extend_from_slice(&data[..len]);
-            Some(out)
-        }
-        // ARGB32
-        5 => {
-            let len = count.checked_mul(4)?;
-            if data.len() < len {
-                return None;
-            }
-            let mut out = Vec::new();
-            out.try_reserve_exact(len).ok()?;
-            for c in data[..len].as_chunks::<4>().0 {
-                out.extend_from_slice(&[c[1], c[2], c[3], c[0]]);
-            }
-            Some(out)
-        }
-        // BGRA32
-        14 => {
-            let len = count.checked_mul(4)?;
-            if data.len() < len {
-                return None;
-            }
-            let mut out = Vec::new();
-            out.try_reserve_exact(len).ok()?;
-            for c in data[..len].as_chunks::<4>().0 {
-                out.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
-            }
-            Some(out)
-        }
-        // DXT1 (BC1)
-        10 => {
-            if data.len() < block_encoded_len(w, h, 8)? {
-                return None;
-            }
-            let mut buf = alloc_u32_buf(count)?;
-            texture2ddecoder::decode_bc1(data, w, h, &mut buf).ok()?;
-            u32_bgra_to_rgba(&buf)
-        }
-        // DXT5 (BC3)
-        12 => {
-            if data.len() < block_encoded_len(w, h, 16)? {
-                return None;
-            }
-            let mut buf = alloc_u32_buf(count)?;
-            texture2ddecoder::decode_bc3(data, w, h, &mut buf).ok()?;
-            u32_bgra_to_rgba(&buf)
-        }
-        // BC7
-        25 => {
-            if data.len() < block_encoded_len(w, h, 16)? {
-                return None;
-            }
-            let mut buf = alloc_u32_buf(count)?;
-            texture2ddecoder::decode_bc7(data, w, h, &mut buf).ok()?;
-            u32_bgra_to_rgba(&buf)
-        }
-        // ETC_RGB4
-        34 => {
-            if data.len() < block_encoded_len(w, h, 8)? {
-                return None;
-            }
-            let mut buf = alloc_u32_buf(count)?;
-            texture2ddecoder::decode_etc1(data, w, h, &mut buf).ok()?;
-            u32_bgra_to_rgba(&buf)
-        }
-        // ETC2_RGB
-        45 => {
-            if data.len() < block_encoded_len(w, h, 8)? {
-                return None;
-            }
-            let mut buf = alloc_u32_buf(count)?;
-            texture2ddecoder::decode_etc2_rgb(data, w, h, &mut buf).ok()?;
-            u32_bgra_to_rgba(&buf)
-        }
-        // ETC2_RGBA8
-        47 => {
-            if data.len() < block_encoded_len(w, h, 16)? {
-                return None;
-            }
-            let mut buf = alloc_u32_buf(count)?;
-            texture2ddecoder::decode_etc2_rgba8(data, w, h, &mut buf).ok()?;
-            u32_bgra_to_rgba(&buf)
-        }
-        _ => None,
-    }
-}
-
-fn encode_flipped_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let row_bytes = (width as usize).checked_mul(4)?;
-    let total_bytes = row_bytes.checked_mul(height as usize)?;
-    if rgba.len() < total_bytes {
-        return None;
-    }
-    let mut flipped = Vec::new();
-    flipped.try_reserve_exact(total_bytes).ok()?;
-    for y in (0..height as usize).rev() {
-        let start = y * row_bytes;
-        flipped.extend_from_slice(&rgba[start..start + row_bytes]);
-    }
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(Cursor::new(&mut out), width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(&flipped).ok()?;
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -1049,12 +919,4 @@ mod tests {
         assert_eq!(derive_title("001", Some("가.ogg")), "가");
     }
 
-    #[test]
-    fn decode_unity_texture_rejects_huge_dimensions_without_oom() {
-        assert!(decode_unity_texture(&[], 16384, 16384, 4).is_none());
-        assert!(decode_unity_texture(&[0u8; 4], 1, 2, 4).is_none());
-        for fmt in [10, 12, 25, 34, 45, 47] {
-            assert!(decode_unity_texture(&[0u8; 4], 4, 4, fmt).is_none(), "fmt={fmt}");
-        }
-    }
 }

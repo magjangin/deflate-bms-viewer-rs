@@ -1,23 +1,19 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
 use crate::bms_exporter;
 use crate::bundle_service::{self, BundleSession};
+use crate::ffmpeg_runner;
 use crate::models::{ExtractBatchResult, ExtractOptions, SongEntry, SongExportResult};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const FFMPEG_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
 
 struct TempFileGuard {
     path: PathBuf,
@@ -78,36 +74,6 @@ fn unique_temp_path(ext: &str) -> PathBuf {
     ))
 }
 
-pub fn find_ffmpeg() -> Option<PathBuf> {
-    let c_default = PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe");
-    if c_default.is_file() {
-        return Some(c_default);
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join("ffmpeg.exe");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local);
-        for sub in [
-            r"DeflateBmsViewer\ffmpeg\ffmpeg.exe",
-            r"MuseDashBmsViewer\ffmpeg\ffmpeg.exe",
-            r"MuseDashBgmTool\ffmpeg\ffmpeg.exe",
-            r"YouTubeTool\ffmpeg\ffmpeg.exe",
-        ] {
-            let cand = base.join(sub);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
 /// 파일·폴더 이름을 Windows/macOS/Linux 모두에서 안전하게 만든다.
 /// - 금지 문자(`<>:"/\|?*`)와 제어 문자 → `_`
 /// - 120자 제한 후 끝의 공백·마침표 제거, 비면 기본 이름
@@ -166,104 +132,6 @@ fn is_reserved_device_name(name: &str) -> bool {
     }
 }
 
-pub fn convert_fsb_with_ffmpeg(
-    ffmpeg: &Path,
-    fsb_path: &Path,
-    output_path: &Path,
-    format: &str,
-) -> Result<(), String> {
-    let mut cmd = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(fsb_path)
-        .arg("-vn");
-
-    match format {
-        "mp3" => {
-            cmd.args(["-c:a", "libmp3lame", "-b:a", "320k"]);
-        }
-        "wav" => {
-            cmd.args(["-c:a", "pcm_s16le"]);
-        }
-        "flac" => {
-            cmd.args(["-c:a", "flac"]);
-        }
-        _ => {
-            cmd.args(["-c:a", "libvorbis", "-q:a", "8"]);
-        }
-    }
-    cmd.arg(output_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    run_command_with_timeout(&mut cmd, FFMPEG_TIMEOUT, &format!("FFmpeg 변환 ({format})"))
-}
-
-fn run_command_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-    label: &str,
-) -> Result<(), String> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{label} 실행 실패: {e}"))?;
-
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err
-                .by_ref()
-                .take(MAX_FFMPEG_STDERR_BYTES as u64)
-                .read_to_end(&mut buf);
-            let _ = std::io::copy(&mut err, &mut std::io::sink());
-            buf
-        })
-    });
-
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
-                    return Err(format!(
-                        "{label} 시간 초과 ({}초)",
-                        timeout.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
-                return Err(format!("{label} 대기 실패: {e}"));
-            }
-        }
-    };
-
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
-        return Err(format!("{label} 실패: {}", stderr.trim()));
-    }
-    Ok(())
-}
-
 fn temp_audio_path(out_base: &Path, ext: &str) -> PathBuf {
     sibling_temp_path(out_base, ext)
 }
@@ -290,7 +158,7 @@ fn write_audio_formats(
         }
         let out_path = out_base.with_extension(&f);
         let temp_out = TempFileGuard::new(temp_audio_path(out_base, &f));
-        if let Err(e) = convert_fsb_with_ffmpeg(ffmpeg, temp_fsb.path(), temp_out.path(), &f) {
+        if let Err(e) = ffmpeg_runner::convert(ffmpeg, temp_fsb.path(), temp_out.path(), &f) {
             warnings.push(e);
             continue;
         }
@@ -484,7 +352,7 @@ pub fn export_batch_with_progress(
     on_progress: impl Fn(usize, usize) + Sync,
 ) -> ExtractBatchResult {
     let started = Instant::now();
-    let ffmpeg = find_ffmpeg();
+    let ffmpeg = ffmpeg_runner::find();
     let total = songs.len();
 
     // 곡 폴더 이름을 한 번의 추출 안에서 대소문자 무시로 중복 제거한다.

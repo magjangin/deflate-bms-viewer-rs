@@ -1,9 +1,11 @@
 mod beat_line_tempo;
 mod bms_exporter;
 mod bundle_service;
+mod ffmpeg_runner;
 mod jackets;
 mod media_exporter;
 mod models;
+mod texture_png;
 mod titles;
 mod unity_bundle;
 
@@ -38,7 +40,7 @@ struct AppState {
 
 #[tauri::command(async)]
 fn get_default_paths() -> (String, Option<String>) {
-    let ff = media_exporter::find_ffmpeg().map(|p| p.to_string_lossy().to_string());
+    let ff = ffmpeg_runner::find().map(|p| p.to_string_lossy().to_string());
     (bundle_service::DEFAULT_GAME_PATH.to_string(), ff)
 }
 
