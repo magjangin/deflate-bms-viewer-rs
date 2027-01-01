@@ -9,6 +9,7 @@
   - `find_bundle_candidates()` / `open_library_bundle()`는 `defaultlocalgroup_assets__track_*.bundle` → `defaultlocalgroup_assets_all_*.bundle` → `*track*.bundle` → `*.bundle` 순서(각 우선순위 내 크기 내림차순)로 후보를 열어 **곡이 발견된 첫 번들**을 선택한다. 최대 크기 번들(`storecatalog`)을 먼저 고르면 0곡이 반환되므로 반드시 이 우선순위를 유지한다.
 - **스트리밍 최적화 (`src-tauri/src/unity_bundle.rs`):**
   - `UnityBundle::open_assets_only()`는 번들 파일 전체를 메모리에 올리지 않고, `File` + `Seek`로 UnityFS 헤더·블록 테이블과 `SerializedFile` 영역만 압축 해제한다.
+  - 트랙 번들은 압축하지 않은 **블록 하나가 파일 전체(938MB)** 다. 그래서 비압축 블록은 `BlockMeta::append_raw()`로 필요한 구간만 파일에서 바로 읽는다. 블록째 읽으면 메모리를 926MB(여는 동안 2.7GB)까지 쓴다(2027-01-01 수정).
   - 헤더 C-string 길이 상한, `comp_info_size`/`uncomp_info_size` 상한 및 `try_reserve_exact`, `checked_add`/`usize::try_from`, 비압축 블록 크기 일치 검증, `read_node`의 `string`/`TypelessData`/`Array` 길이 검증으로 손상된 입력의 OOM/중단을 방지한다.
   - `SerializedFileIndex`는 `path_id -> index` 해시맵으로 O(1) 오브젝트 조회를 제공하고, `Arc<BundleSession>`으로 세션에 캐시된다. `read_node`는 TypeTree 재귀 깊이 상한(64)과 0바이트 원소 거대 배열(65,536 초과) 거부를 적용한다. 압축 텍스처(BC1/BC3/BC7/ETC1/ETC2)는 디코딩 전 최소 블록 크기를 검증하며 `m_TextureFormat`은 `i32::try_from`으로 변환한다.
   - 커버(`Texture2D` / `Sprite -> m_RD.texture`, `.resS`) 및 음원(`AudioClip`, `.resource`)은 `read_uncompressed_range()`로 해당 오프셋에 겹치는 LZ4 블록만 온디맨드로 디코드하며, 리소스 폴백 시 빈 파일명 매칭과 `.resS`↔`.resource` 교차 폴백을 막는다.
@@ -43,6 +44,8 @@ Set-Location "H:\source\repos\deflate-bms-viewer-rs"
 npx tauri build --no-bundle
 # 출력: H:\source\repos\deflate-bms-viewer-rs\src-tauri\target\release\deflate-bms-viewer-rs.exe
 ```
+
+- **`cargo build --release`로 실행 파일을 만들지 말 것.** 화면 파일이 빠져, 켜면 "localhost 연결을 거부했습니다"만 나온다(2026-12-31에 만든 것이 그랬다). `src/main.rs`가 컴파일 단계에서 막는다. 만든 뒤에는 창 제목만 보지 말고 목록이 뜨는지까지 볼 것.
 
 > **쓰는 실행 파일은 `publish\deflate-bms-viewer-rs.exe`에 둔다(Git 제외, 2026-12-26):** `src-tauri\target`은 디스크를 정리할 때 통째로 지워져 EXE까지 두 번 사라졌다. 새로 빌드하면 `target\release`의 EXE를 `publish`로 복사한다.
 
