@@ -333,6 +333,35 @@ struct BlockMeta {
     comp_type: u32,
 }
 
+impl BlockMeta {
+    /// 압축하지 않은 블록의 `start`부터 `len`바이트를 파일에서 곧바로 `out` 뒤에 붙인다.
+    /// DEFLATE 트랙 번들은 블록 하나가 파일 전체(938MB)라, 블록째 읽으면 메모리를 2.7GB까지 쓴다.
+    fn append_raw(
+        &self,
+        f: &mut File,
+        start: u64,
+        len: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if self.comp_size != self.uncomp_size {
+            return Err(format!(
+                "비압축 블록 크기 불일치: {} / {}",
+                self.comp_size, self.uncomp_size
+            ));
+        }
+        f.seek(SeekFrom::Start(self.comp_offset.saturating_add(start)))
+            .map_err(|e| format!("블록 시크 실패: {e}"))?;
+        let read = f
+            .take(len)
+            .read_to_end(out)
+            .map_err(|e| format!("블록 읽기 실패: {e}"))?;
+        if read as u64 != len {
+            return Err(format!("블록이 잘렸습니다: {read} / {len}"));
+        }
+        Ok(())
+    }
+}
+
 /// 대용량 UnityFS(1GB+) 스트리밍 지원 번들 핸들.
 /// `open_assets_only`로 SerializedFile 영역만 메모리에 올리고,
 /// `.resS`/`.resource` 스트리밍 데이터는 필요한 LZ4 블록만 온디맨드로 디코드한다.
@@ -523,6 +552,11 @@ impl UnityBundle {
             if (data.len() as u64) >= needed_end {
                 break;
             }
+            if blk.comp_type == 0 {
+                let len = (blk.uncomp_size as u64).min(needed_end - data.len() as u64);
+                blk.append_raw(&mut f, 0, len, &mut data)?;
+                continue;
+            }
             let c_len = blk.comp_size as usize;
             if c_len > comp_buf.capacity() {
                 comp_buf
@@ -601,6 +635,12 @@ impl UnityBundle {
             }
             let blk_end = blk.uncomp_offset.saturating_add(blk.uncomp_size as u64);
             if blk_end <= offset {
+                continue;
+            }
+            if blk.comp_type == 0 {
+                let start = offset.saturating_sub(blk.uncomp_offset);
+                let len = end.min(blk_end) - blk.uncomp_offset - start;
+                blk.append_raw(&mut f, start, len, &mut out)?;
                 continue;
             }
 
@@ -1181,5 +1221,78 @@ mod lzma_block_tests {
         let res = UnityBundle::open_assets_only(&path);
         let _ = std::fs::remove_file(&path);
         assert!(res.is_err());
+    }
+}
+
+#[cfg(test)]
+mod raw_block_tests {
+    use super::*;
+
+    /// 압축하지 않은 블록 두 개로 된 작은 UnityFS 파일. 앞은 SerializedFile, 뒤는 `.resource`.
+    fn write_bundle(name: &str, assets: &[u8], resource: &[u8], split: usize) -> PathBuf {
+        let body = [assets, resource].concat();
+        let mut info = vec![0u8; 16];
+        info.extend_from_slice(&2u32.to_be_bytes());
+        for size in [split, body.len() - split] {
+            info.extend_from_slice(&(size as u32).to_be_bytes());
+            info.extend_from_slice(&(size as u32).to_be_bytes());
+            info.extend_from_slice(&0u16.to_be_bytes());
+        }
+        info.extend_from_slice(&2u32.to_be_bytes());
+        for (offset, size, entry) in [
+            (0, assets.len(), "CAB-1\0"),
+            (assets.len(), resource.len(), "CAB-1.resource\0"),
+        ] {
+            info.extend_from_slice(&(offset as u64).to_be_bytes());
+            info.extend_from_slice(&(size as u64).to_be_bytes());
+            info.extend_from_slice(&0u32.to_be_bytes());
+            info.extend_from_slice(entry.as_bytes());
+        }
+
+        let mut file = b"UnityFS\0".to_vec();
+        file.extend_from_slice(&6u32.to_be_bytes());
+        file.extend_from_slice(b"5.x.x\02022.3.62f2\0");
+        file.extend_from_slice(&0i64.to_be_bytes());
+        file.extend_from_slice(&(info.len() as u32).to_be_bytes());
+        file.extend_from_slice(&(info.len() as u32).to_be_bytes());
+        file.extend_from_slice(&0x40u32.to_be_bytes());
+        file.extend_from_slice(&info);
+        file.extend_from_slice(&body);
+
+        let path = std::env::temp_dir().join(format!("{name}-{}.bundle", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        path
+    }
+
+    #[test]
+    fn raw_blocks_load_only_the_serialized_file() {
+        let assets: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let resource: Vec<u8> = (0..5000u32).map(|i| (i % 239) as u8).collect();
+        // 첫 블록이 SerializedFile을 지나 리소스 중간까지 이어진다
+        let path = write_bundle("raw-blocks", &assets, &resource, 1300);
+        let bundle = UnityBundle::open_assets_only(&path).unwrap();
+        assert_eq!(bundle.data, assets);
+
+        // 블록 안, 블록 경계, 메모리와 파일의 경계, 끝
+        for (offset, size) in [(0, 10), (990, 20), (0, 5000), (4999, 1)] {
+            let got = bundle.read_resource_bytes("CAB-1.resource", offset as u64, size as u64);
+            assert_eq!(got.as_deref(), Some(&resource[offset..offset + size]));
+        }
+        assert!(bundle.read_resource_bytes("CAB-1.resource", 4999, 2).is_none());
+        let all = [&assets[..], &resource[..]].concat();
+        assert_eq!(bundle.read_uncompressed_range(290, 1100).unwrap(), all[290..1390]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn truncated_raw_block_is_an_error() {
+        let path = write_bundle("raw-short", &[7; 100], &[8; 100], 150);
+        let bundle = UnityBundle::open_assets_only(&path).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 20).unwrap();
+        drop(file);
+        assert!(bundle.read_resource_bytes("CAB-1.resource", 0, 80).is_some());
+        assert!(bundle.read_resource_bytes("CAB-1.resource", 0, 100).is_none());
+        let _ = std::fs::remove_file(path);
     }
 }
